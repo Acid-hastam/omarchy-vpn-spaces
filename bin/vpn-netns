@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# vpn-netns — Manage isolated WireGuard network namespaces ("vpn-<slug>").
+# Each tunnel's outer UDP socket stays bound to PID 1's host namespace while its
+# WireGuard interface, routes, and DNS live exclusively inside its own namespace.
+
+set -euo pipefail
+
+CONFIG_DIR="/etc/vpn-netns"
+DEFAULT_PROFILE_FILE="${CONFIG_DIR}/default-profile"
+
+resolve_default_profile() {
+    if [[ -n "${VPN_PROFILE:-}" ]]; then
+        printf '%s\n' "$VPN_PROFILE"
+        return 0
+    fi
+    if [[ -r "$DEFAULT_PROFILE_FILE" ]]; then
+        tr -d '[:space:]' < "$DEFAULT_PROFILE_FILE"
+        return 0
+    fi
+    local first
+    first="$(find "$CONFIG_DIR" -maxdepth 1 -type f -name '*.conf' 2>/dev/null | sort | head -n1 || true)"
+    if [[ -n "$first" ]]; then
+        basename "$first" .conf
+        return 0
+    fi
+    return 1
+}
+
+PROFILE=""
+if [[ "${1:-}" == "--profile" ]]; then
+    [[ $# -ge 2 ]] || { echo "[ERROR] Missing value for --profile" >&2; exit 1; }
+    PROFILE="$2"
+    shift 2
+else
+    PROFILE="$(resolve_default_profile || true)"
+fi
+
+[[ -n "$PROFILE" ]] || {
+    echo "[ERROR] No VPN profile specified and no profiles found in $CONFIG_DIR." >&2
+    exit 1
+}
+
+# Validate profile slug to keep Linux IFNAMSIZ (15 chars) safe for wg-<slug>
+if ! [[ "$PROFILE" =~ ^[a-z0-9][a-z0-9_-]{0,11}$ ]]; then
+    echo "[ERROR] Invalid profile slug '$PROFILE' (use 1-12 lowercase [a-z0-9_-])." >&2
+    exit 1
+fi
+
+NS_NAME="${NS_NAME:-vpn-${PROFILE}}"
+WG_IFACE="${WG_IFACE:-wg-${PROFILE}}"
+CONF_FILE="${CONFIG_DIR}/${PROFILE}.conf"
+ORIG_ARGS=("--profile" "$PROFILE" "$@")
+
+die()  { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
+log()  { printf '[*] %s\n' "$*"; }
+
+require_root() {
+    [[ ${EUID} -eq 0 ]] || die "Must run as root."
+    local self_net root_net self_mnt root_mnt
+    self_net="$(readlink /proc/self/ns/net || true)"
+    root_net="$(readlink /proc/1/ns/net || true)"
+    self_mnt="$(readlink /proc/self/ns/mnt || true)"
+    root_mnt="$(readlink /proc/1/ns/mnt || true)"
+    if [[ "$self_net" != "$root_net" || "$self_mnt" != "$root_mnt" ]]; then
+        exec nsenter -t 1 -m -n -- "$0" "${ORIG_ARGS[@]}"
+    fi
+}
+
+netns_exists() {
+    ip netns list | awk '{print $1}' | grep -Fxq "$NS_NAME"
+}
+
+load_conf() {
+    [[ -r "$CONF_FILE" ]] || die "WireGuard profile config not found: $CONF_FILE"
+    # shellcheck disable=SC1090
+    source "$CONF_FILE"
+    [[ -n "${WG_ADDRESS:-}" && -n "${WG_PRIVATE_KEY:-}" && -n "${WG_PEER_PUBKEY:-}" && -n "${WG_ENDPOINT_HOST:-}" && -n "${WG_ENDPOINT_PORT:-}" ]] \
+        || die "Incomplete WireGuard config in $CONF_FILE"
+}
+
+resolve_ipv4() {
+    local host="$1"
+    if [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        printf '%s\n' "$host"
+        return 0
+    fi
+    local ip
+    ip="$(getent ahostsv4 "$host" | awk 'NR==1 {print $1}' || true)"
+    if [[ -z "$ip" ]]; then
+        ip="$(python3 -c "import socket,sys; print(socket.gethostbyname(sys.argv[1]))" "$host" 2>/dev/null || true)"
+    fi
+    [[ -n "$ip" ]] || die "Could not resolve endpoint host: $host"
+    printf '%s\n' "$ip"
+}
+
+is_healthy() {
+    netns_exists || return 1
+    ip -n "$NS_NAME" link show dev "$WG_IFACE" &>/dev/null || return 1
+    ip -n "$NS_NAME" route show default | grep -qF "dev $WG_IFACE" || return 1
+    return 0
+}
+
+attach_wg_iface() {
+    local endpoint_ip="$1"
+    ip link add dev "$WG_IFACE" type wireguard
+    if [[ -n "${WG_PRESHARED_KEY:-}" ]]; then
+        wg set "$WG_IFACE" \
+            private-key <(printf '%s\n' "$WG_PRIVATE_KEY") \
+            peer "$WG_PEER_PUBKEY" \
+            preshared-key <(printf '%s\n' "$WG_PRESHARED_KEY") \
+            endpoint "${endpoint_ip}:${WG_ENDPOINT_PORT}" \
+            allowed-ips "${WG_ALLOWED_IPS:-0.0.0.0/0}" \
+            persistent-keepalive "${WG_KEEPALIVE:-10}"
+    else
+        wg set "$WG_IFACE" \
+            private-key <(printf '%s\n' "$WG_PRIVATE_KEY") \
+            peer "$WG_PEER_PUBKEY" \
+            endpoint "${endpoint_ip}:${WG_ENDPOINT_PORT}" \
+            allowed-ips "${WG_ALLOWED_IPS:-0.0.0.0/0}" \
+            persistent-keepalive "${WG_KEEPALIVE:-10}"
+    fi
+
+    ip link set "$WG_IFACE" netns "$NS_NAME"
+
+    ip -n "$NS_NAME" link set lo up
+    if [[ -n "${WG_MTU:-}" ]]; then
+        ip -n "$NS_NAME" link set dev "$WG_IFACE" mtu "$WG_MTU"
+    fi
+    ip -n "$NS_NAME" addr add "$WG_ADDRESS" dev "$WG_IFACE"
+    ip -n "$NS_NAME" link set dev "$WG_IFACE" up
+    ip -n "$NS_NAME" route add default dev "$WG_IFACE"
+}
+
+cmd_up() {
+    require_root
+    load_conf
+
+    if netns_exists || ip link show dev "$WG_IFACE" &>/dev/null; then
+        cmd_down >/dev/null 2>&1 || true
+    fi
+
+    local endpoint_ip
+    endpoint_ip="$(resolve_ipv4 "$WG_ENDPOINT_HOST")"
+
+    log "Creating network namespace '$NS_NAME' with WireGuard '$PROFILE' ($endpoint_ip:$WG_ENDPOINT_PORT)..."
+    ip netns add "$NS_NAME"
+    attach_wg_iface "$endpoint_ip"
+
+    mkdir -p "/etc/netns/${NS_NAME}"
+    : > "/etc/netns/${NS_NAME}/resolv.conf"
+    IFS=',' read -ra dns_list <<< "${WG_DNS:-1.1.1.1,1.0.0.1}"
+    for dns in "${dns_list[@]}"; do
+        dns="${dns// /}"
+        [[ -n "$dns" ]] && printf 'nameserver %s\n' "$dns" >> "/etc/netns/${NS_NAME}/resolv.conf"
+    done
+
+    # Bypass systemd-resolved socket on /run so glibc inside the namespace uses
+    # /etc/netns/<ns>/resolv.conf over WireGuard instead of the host ISP DNS.
+    if [[ -f /etc/nsswitch.conf ]]; then
+        sed -E 's/resolve[[:space:]]+\[!UNAVAIL=return\][[:space:]]*//g; s/[[:space:]]+resolve([[:space:]]|$)/\1/g' \
+            /etc/nsswitch.conf > "/etc/netns/${NS_NAME}/nsswitch.conf"
+    fi
+
+    log "Namespace '$NS_NAME' is up."
+}
+
+cmd_ensure() {
+    require_root
+    if is_healthy; then
+        return 0
+    fi
+    cmd_up
+}
+
+cmd_down() {
+    require_root
+    ip link delete dev "$WG_IFACE" 2>/dev/null || true
+    if netns_exists; then
+        ip netns delete "$NS_NAME" || true
+    fi
+    rm -rf "/etc/netns/${NS_NAME}" || true
+    log "Namespace '$NS_NAME' removed."
+}
+
+cmd_status() {
+    require_root
+    if ! netns_exists; then
+        printf 'Namespace "%s" (%s) is DOWN.\n' "$NS_NAME" "$PROFILE"
+        return 1
+    fi
+    printf '=== Namespace: %s (%s) ===\n' "$NS_NAME" "$PROFILE"
+    ip -n "$NS_NAME" -br addr
+    printf '\n--- WireGuard ---\n'
+    ip netns exec "$NS_NAME" wg show "$WG_IFACE" || true
+    printf '\n--- Routes ---\n'
+    ip -n "$NS_NAME" route show
+    if [[ -f "/etc/netns/${NS_NAME}/resolv.conf" ]]; then
+        printf '\n--- DNS ---\n'
+        cat "/etc/netns/${NS_NAME}/resolv.conf"
+    fi
+}
+
+cmd_exec_user() {
+    require_root
+    local target_user="${SUDO_USER:-}"
+    [[ -n "$target_user" && "$target_user" != "root" ]] || die "exec-user must be invoked via sudo from a non-root user."
+    [[ $# -ge 1 ]] || die "Usage: vpn-netns [--profile <slug>] exec-user <command> [args...]"
+
+    is_healthy || cmd_up >/dev/null
+
+    local target_uid target_gid target_home
+    target_uid="$(id -u "$target_user")"
+    target_gid="$(id -g "$target_user")"
+    target_home="$(getent passwd "$target_user" | cut -d: -f6)"
+
+    unset SUDO_COMMAND SUDO_USER SUDO_UID SUDO_GID SUDO_HOME SUDO_TTY
+    export HOME="$target_home" USER="$target_user" LOGNAME="$target_user"
+
+    exec ip netns exec "$NS_NAME" setpriv --reuid="$target_uid" --regid="$target_gid" --init-groups -- "$@"
+}
+
+case "${1:-}" in
+    up)        shift; cmd_up "$@" ;;
+    ensure)    shift; cmd_ensure "$@" ;;
+    down)      shift; cmd_down "$@" ;;
+    status)    shift; cmd_status "$@" ;;
+    exec-user) shift; cmd_exec_user "$@" ;;
+    *)
+        cat <<'EOF'
+Usage: vpn-netns [--profile <slug>] {up|ensure|down|status|exec-user <cmd...>}
+EOF
+        exit 1
+        ;;
+esac

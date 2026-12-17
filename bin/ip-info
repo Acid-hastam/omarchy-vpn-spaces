@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""ip-info — Display full IP geolocation/network details from ip-api.com."""
+
+import json
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+FIELDS = "66846719"
+
+LABELS = [
+    ("query", "IP"),
+    ("continent", "Continent"),
+    ("continentCode", "Continent Code"),
+    ("country", "Country"),
+    ("countryCode", "Country Code"),
+    ("regionName", "Region"),
+    ("region", "Region Code"),
+    ("city", "City"),
+    ("district", "District"),
+    ("zip", "ZIP"),
+    ("lat", "Latitude"),
+    ("lon", "Longitude"),
+    ("timezone", "Timezone"),
+    ("offset", "UTC Offset"),
+    ("currency", "Currency"),
+    ("isp", "ISP"),
+    ("org", "Org"),
+    ("as", "AS"),
+    ("asname", "AS Name"),
+    ("reverse", "Reverse DNS"),
+    ("mobile", "Mobile"),
+    ("proxy", "Proxy / VPN"),
+    ("hosting", "Hosting / DC"),
+]
+
+
+def format_offset(seconds: int | float) -> str:
+    sign = "+" if seconds >= 0 else "-"
+    total = abs(int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes = rem // 60
+    return f"UTC{sign}{hours:02d}:{minutes:02d} ({int(seconds)}s)"
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    raw_json = False
+    target = ""
+
+    for arg in args:
+        if arg in {"-j", "--json"}:
+            raw_json = True
+        elif arg in {"-h", "--help"}:
+            print("Usage: ip info [ip-or-domain] [--json]")
+            return 0
+        elif not target:
+            target = arg
+        else:
+            print(f"Unexpected argument: {arg}", file=sys.stderr)
+            return 1
+
+    encoded_target = urllib.parse.quote(target, safe="")
+    url = f"http://ip-api.com/json/{encoded_target}?fields={FIELDS}"
+
+    try:
+        with urllib.request.urlopen(url, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        print(f"ip-api request failed: {exc}", file=sys.stderr)
+        return 1
+
+    if raw_json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0 if data.get("status") == "success" else 1
+
+    if data.get("status") != "success":
+        print(f"Lookup failed: {data.get('message', 'unknown error')} (query: {data.get('query', target)})", file=sys.stderr)
+        return 1
+
+    use_color = sys.stdout.isatty()
+    bold = "\033[1m" if use_color else ""
+    cyan = "\033[36m" if use_color else ""
+    dim = "\033[2m" if use_color else ""
+    reset = "\033[0m" if use_color else ""
+
+    for key, label in LABELS:
+        val = data.get(key)
+        if key == "offset" and isinstance(val, (int, float)):
+            display = format_offset(val)
+        elif isinstance(val, bool):
+            display = "yes" if val else "no"
+        elif val == "" or val is None:
+            display = f"{dim}-{reset}"
+        else:
+            display = str(val)
+        print(f"{cyan}{label:<16}{reset} {bold if key == 'query' else ''}{display}{reset}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

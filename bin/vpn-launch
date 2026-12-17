@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""vpn-launch — Launch a desktop app (.desktop ID) or CLI command inside a VPN namespace."""
+
+import configparser
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+NETNS_BIN = "/usr/local/bin/vpn-netns"
+PROFILE_ROOT = Path.home() / ".local" / "share" / "vpn-profiles"
+PROFILES_JSON = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "omarchy" / "vpn-spaces" / "profiles.json"
+
+CHROMIUM_BINS = {
+    "google-chrome": "google-chrome",
+    "google-chrome-stable": "google-chrome",
+    "google-chrome-beta": "google-chrome-beta",
+    "google-chrome-unstable": "google-chrome-unstable",
+    "chromium": "chromium",
+    "chromium-browser": "chromium",
+    "brave": "BraveSoftware/Brave-Browser",
+    "brave-browser": "BraveSoftware/Brave-Browser",
+    "microsoft-edge": "microsoft-edge",
+    "microsoft-edge-stable": "microsoft-edge",
+    "vivaldi": "vivaldi",
+    "vivaldi-stable": "vivaldi",
+}
+
+FIREFOX_BINS = {
+    "firefox": [".config/mozilla/firefox", ".mozilla/firefox"],
+    "firefox-developer-edition": [".config/mozilla/firefox", ".mozilla/firefox"],
+    "firefox-nightly": [".config/mozilla/firefox", ".mozilla/firefox"],
+    "zen-browser": [".zen"],
+    "librewolf": [".librewolf"],
+}
+
+
+def resolve_profile_slug(requested: str | None) -> str:
+    if requested:
+        val = requested.strip().lower()
+        if val.startswith("vpn-"):
+            val = val[4:]
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,11}", val):
+            raise ValueError(f"Invalid profile slug: {requested}")
+        return val
+
+    if PROFILES_JSON.is_file():
+        try:
+            data = json.loads(PROFILES_JSON.read_text(encoding="utf-8"))
+            if isinstance(data, list) and data:
+                slug = str(data[0].get("profile", "")).strip().lower()
+                if slug:
+                    return slug
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    default_file = Path("/etc/vpn-netns/default-profile")
+    if default_file.is_file():
+        slug = default_file.read_text(encoding="utf-8").strip().lower()
+        if slug:
+            return slug
+
+    raise RuntimeError("No VPN profile configured. Run 'omarchy-vpn-spaces install' first.")
+
+
+def application_dirs() -> list[Path]:
+    dirs = []
+    xdg_data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    dirs.append(xdg_data_home / "applications")
+    for d in os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":"):
+        if d:
+            dirs.append(Path(d) / "applications")
+    dirs.append(Path("/var/lib/flatpak/exports/share/applications"))
+    dirs.append(Path.home() / ".local/share/flatpak/exports/share/applications")
+    return dirs
+
+
+def find_desktop_file(desktop_id: str) -> Path | None:
+    candidates = [f"{desktop_id}.desktop"]
+    if desktop_id.endswith(".desktop"):
+        candidates.append(desktop_id)
+    for name in candidates:
+        for base in application_dirs():
+            candidate = base / name
+            if candidate.is_file():
+                return candidate
+            if "-" in name:
+                sub = base / name.replace("-", "/", 1)
+                if sub.is_file():
+                    return sub
+    return None
+
+
+def strip_wrappers(tokens: list[str]) -> list[str]:
+    changed = True
+    while changed and tokens:
+        changed = False
+        base = Path(tokens[0]).name
+        if base == "vpn-bypass":
+            tokens = tokens[1:]
+            changed = True
+        elif base == "uwsm-app":
+            i = 1
+            while i < len(tokens):
+                if tokens[i] == "--":
+                    i += 1
+                    break
+                if tokens[i] in {"-p", "-u", "-t", "-s", "-a", "-d"} and i + 1 < len(tokens):
+                    i += 2
+                    continue
+                if tokens[i].startswith("-"):
+                    i += 1
+                    continue
+                break
+            tokens = tokens[i:]
+            changed = True
+        elif base == "setsid" and len(tokens) > 1:
+            tokens = tokens[1:]
+            changed = True
+    return tokens
+
+
+def default_browser_exec(chromium_only: bool = False) -> str | None:
+    candidates: list[str] = []
+    try:
+        res = subprocess.run(["omarchy-cmd-default-browser"], capture_output=True, text=True, check=False)
+        default_id = res.stdout.strip()
+        if default_id:
+            candidates.append(default_id)
+    except OSError:
+        pass
+
+    if chromium_only:
+        chromium_prefixes = ("chromium", "google-chrome", "brave", "microsoft-edge", "opera", "vivaldi", "helium")
+        if not candidates or not candidates[0].startswith(chromium_prefixes):
+            candidates = ["google-chrome.desktop", "chromium.desktop"]
+
+    for browser_id in candidates:
+        path = find_desktop_file(browser_id)
+        if path is None:
+            continue
+        cp = configparser.ConfigParser(interpolation=None)
+        cp.read(path, encoding="utf-8")
+        if "Desktop Entry" in cp:
+            exec_line = cp["Desktop Entry"].get("Exec", "").strip()
+            if exec_line:
+                toks = strip_wrappers(shlex.split(exec_line))
+                if toks:
+                    return toks[0]
+    return "google-chrome-stable" if chromium_only else None
+
+
+def resolve_omarchy_launchers(tokens: list[str], terminal: bool) -> tuple[list[str], bool]:
+    if not tokens:
+        return tokens, terminal
+
+    head = Path(tokens[0]).name
+    args = tokens[1:]
+
+    if head == "omarchy-launch-tui":
+        while args and (args[0].startswith("--app-id=") or args[0].startswith("--title=")):
+            args = args[1:]
+        return args, True
+
+    if head == "omarchy-launch-terminal":
+        cleaned_args: list[str] = []
+        i = 0
+        while i < len(args):
+            if args[i] in {"-e", "--"}:
+                cleaned_args.extend(args[i + 1 :])
+                break
+            if args[i].startswith("--dir=") or args[i].startswith("--app-id=") or args[i].startswith("--pid="):
+                i += 1
+                continue
+            cleaned_args.append(args[i])
+            i += 1
+        if cleaned_args:
+            return ["xdg-terminal-exec", "-e", *cleaned_args], False
+        return ["xdg-terminal-exec"], False
+
+    if head == "omarchy-launch-webapp":
+        browser = default_browser_exec(chromium_only=True)
+        if browser and args:
+            return [browser, f"--app={args[0]}", *args[1:]], False
+
+    if head == "omarchy-launch-browser":
+        browser = default_browser_exec(chromium_only=False)
+        if browser:
+            return [browser, *args], False
+
+    return tokens, terminal
+
+
+def parse_desktop_entry(path: Path) -> tuple[list[str], bool, str | None]:
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read(path, encoding="utf-8")
+    if "Desktop Entry" not in cp:
+        raise RuntimeError(f"Missing [Desktop Entry] in {path}")
+    entry = cp["Desktop Entry"]
+    exec_line = entry.get("Exec", "").strip()
+    if not exec_line:
+        raise RuntimeError(f"Missing Exec= in {path}")
+
+    tokens = strip_wrappers(shlex.split(exec_line))
+
+    field_codes = {"%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%v", "%m", "%c", "%k", "%i"}
+    cleaned = [tok for tok in tokens if tok not in field_codes]
+
+    terminal = entry.get("Terminal", "false").strip().lower() in {"1", "true", "yes"}
+    cleaned, terminal = resolve_omarchy_launchers(cleaned, terminal)
+    workdir = entry.get("Path", "").strip() or None
+    return cleaned, terminal, workdir
+
+
+def find_default_firefox_profile(rel_roots: list[str]) -> Path | None:
+    for rel in rel_roots:
+        base = Path.home() / rel
+        ini = base / "profiles.ini"
+        if not ini.is_file():
+            continue
+        cp = configparser.ConfigParser(interpolation=None)
+        cp.read(ini, encoding="utf-8")
+
+        for sec in cp.sections():
+            if sec.startswith("Install") and cp.has_option(sec, "Default"):
+                p = base / cp.get(sec, "Default")
+                if p.is_dir():
+                    return p
+        for sec in cp.sections():
+            if sec.startswith("Profile") and cp.get(sec, "Default", fallback="") == "1":
+                path_val = cp.get(sec, "Path", fallback="")
+                is_rel = cp.get(sec, "IsRelative", fallback="1") == "1"
+                p = (base / path_val) if is_rel else Path(path_val)
+                if p.is_dir():
+                    return p
+    return None
+
+
+def sanitize_firefox_profile(dst: Path) -> None:
+    for lock_name in ("lock", ".parentlock", "parent.lock"):
+        lp = dst / lock_name
+        if lp.exists() or lp.is_symlink():
+            try:
+                lp.unlink()
+            except OSError:
+                pass
+    prefs = dst / "prefs.js"
+    if prefs.is_file():
+        text = prefs.read_text(encoding="utf-8", errors="ignore")
+        cleaned = re.sub(r'^user_pref\("toolkit\.startup\.recent_crashes",\s*\d+\);\n?', "", text, flags=re.M)
+        if cleaned != text:
+            prefs.write_text(cleaned, encoding="utf-8")
+    user_js = dst / "user.js"
+    marker = 'user_pref("toolkit.startup.max_resumed_crashes", -1);'
+    existing = user_js.read_text(encoding="utf-8", errors="ignore") if user_js.is_file() else ""
+    if marker not in existing:
+        user_js.write_text((existing.rstrip("\n") + "\n" + marker + "\n").lstrip("\n"), encoding="utf-8")
+
+
+def seed_firefox_profile(bin_name: str, dst: Path) -> None:
+    if (dst / "prefs.js").is_file():
+        sanitize_firefox_profile(dst)
+        return
+    src = find_default_firefox_profile(FIREFOX_BINS[bin_name])
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src is None:
+        dst.mkdir(parents=True, exist_ok=True)
+        sanitize_firefox_profile(dst)
+        return
+
+    skip_names = {"lock", ".parentlock", "parent.lock", "cache2", "startupCache", "crashes", "minidumps"}
+
+    def ignore_fn(_dir: str, entries: list[str]) -> set[str]:
+        return {e for e in entries if e in skip_names}
+
+    shutil.copytree(src, dst, ignore=ignore_fn, dirs_exist_ok=True, symlinks=True)
+    sanitize_firefox_profile(dst)
+
+
+def seed_chromium_profile(bin_name: str, dst: Path) -> None:
+    if (dst / "Default").is_dir():
+        return
+    cfg_rel = CHROMIUM_BINS.get(bin_name)
+    src = (Path.home() / ".config" / cfg_rel) if cfg_rel else None
+    dst.mkdir(parents=True, exist_ok=True)
+    if src is None or not (src / "Default").is_dir():
+        return
+
+    skip_names = {
+        "SingletonLock",
+        "SingletonCookie",
+        "SingletonSocket",
+        "Cache",
+        "Code Cache",
+        "GPUCache",
+        "DawnGraphiteCache",
+        "DawnWebGPUCache",
+        "Crashpad",
+    }
+
+    def ignore_fn(_dir: str, entries: list[str]) -> set[str]:
+        return {e for e in entries if e in skip_names}
+
+    shutil.copytree(src / "Default", dst / "Default", ignore=ignore_fn, dirs_exist_ok=True, symlinks=True)
+    local_state = src / "Local State"
+    if local_state.is_file() and not (dst / "Local State").exists():
+        shutil.copy2(local_state, dst / "Local State")
+
+
+def find_cmd_head_index(cmd: list[str]) -> int:
+    idx = 0
+    while idx < len(cmd) and Path(cmd[idx]).name == "env":
+        idx += 1
+        while idx < len(cmd) and ("=" in cmd[idx] or cmd[idx].startswith("-")):
+            idx += 1
+    return idx
+
+
+def browser_running_in_netns(bin_name: str, netns_file: Path) -> bool:
+    if not netns_file.exists():
+        return False
+    try:
+        target_inode = netns_file.stat().st_ino
+        uid = os.getuid()
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                if entry.stat().st_uid != uid:
+                    continue
+                cmdline = (entry / "cmdline").read_bytes().split(b"\0")
+                if not cmdline or not cmdline[0]:
+                    continue
+                if Path(cmdline[0].decode("utf-8", errors="ignore")).name != bin_name:
+                    continue
+                if (entry / "ns" / "net").stat().st_ino == target_inode:
+                    return True
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return False
+
+
+def prepare_browser_for_vpn(cmd: list[str], env: dict[str, str], profile: str) -> list[str]:
+    idx = find_cmd_head_index(cmd)
+    if idx >= len(cmd):
+        return cmd
+
+    bin_name = Path(cmd[idx]).name
+    if bin_name in CHROMIUM_BINS and not any(a.startswith("--user-data-dir") for a in cmd):
+        profile_dir = PROFILE_ROOT / f"{profile}-{bin_name}"
+        seed_chromium_profile(bin_name, profile_dir)
+        return cmd[: idx + 1] + [f"--user-data-dir={profile_dir}"] + cmd[idx + 1 :]
+
+    if bin_name in FIREFOX_BINS and "--profile" not in cmd and "-P" not in cmd:
+        profile_dir = PROFILE_ROOT / f"{profile}-{bin_name}"
+        seed_firefox_profile(bin_name, profile_dir)
+        env["MOZ_DBUS_REMOTE"] = "0"
+        if "--no-remote" not in cmd:
+            return cmd[: idx + 1] + ["--no-remote", "--profile", str(profile_dir)] + cmd[idx + 1 :]
+        return cmd[: idx + 1] + ["--profile", str(profile_dir)] + cmd[idx + 1 :]
+
+    return cmd
+
+
+def session_environment() -> dict[str, str]:
+    env = {}
+    try:
+        res = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True, check=False)
+        for line in res.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                env[k] = v
+    except OSError:
+        pass
+    env.update(os.environ)
+    return env
+
+
+def launch_in_netns(cmd: list[str], profile_slug: str, workdir: str | None = None) -> None:
+    netns_file = Path(f"/var/run/netns/vpn-{profile_slug}")
+    env = session_environment()
+    subprocess.run(["sudo", "-n", NETNS_BIN, "--profile", profile_slug, "ensure"], check=True)
+
+    idx = find_cmd_head_index(cmd)
+    bin_name = Path(cmd[idx]).name if idx < len(cmd) else ""
+    if bin_name in FIREFOX_BINS and browser_running_in_netns(bin_name, netns_file):
+        subprocess.run(
+            [
+                "omarchy-notification-send",
+                "-u",
+                "normal",
+                f"VPN ({profile_slug}) {bin_name} is already open",
+                "Use Ctrl+N inside the open VPN Firefox window to open another window.",
+            ],
+            env=env,
+            check=False,
+        )
+        return
+
+    cmd = prepare_browser_for_vpn(cmd, env, profile_slug)
+    user_path = env.get("PATH", "/usr/local/bin:/usr/bin")
+    full_cmd = [
+        "sudo", "-E", "-n", NETNS_BIN, "--profile", profile_slug,
+        "exec-user", "/usr/bin/env", f"PATH={user_path}", *cmd,
+    ]
+    subprocess.Popen(
+        full_cmd,
+        env=env,
+        cwd=workdir if workdir and os.path.isdir(workdir) else str(Path.home()),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    requested_profile = None
+    if len(args) >= 2 and args[0] == "--profile":
+        requested_profile = args[1]
+        args = args[2:]
+
+    if not args or args[0] in {"-h", "--help"}:
+        print("Usage: vpn-launch [--profile <slug>] <desktop-id> | --cmd <command...>", file=sys.stderr)
+        return 1
+
+    profile_slug = resolve_profile_slug(requested_profile)
+
+    if args[0] == "--cmd":
+        cmd = args[1:]
+        if not cmd:
+            print("Missing command after --cmd", file=sys.stderr)
+            return 1
+        launch_in_netns(cmd, profile_slug)
+        return 0
+
+    desktop_id = args[0]
+    desktop_path = find_desktop_file(desktop_id)
+    if desktop_path is None:
+        print(f"Desktop entry not found: {desktop_id}", file=sys.stderr)
+        return 1
+
+    cmd, terminal, workdir = parse_desktop_entry(desktop_path)
+    if terminal:
+        cmd = ["xdg-terminal-exec", "-e", *cmd]
+
+    launch_in_netns(cmd, profile_slug, workdir=workdir)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

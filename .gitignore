@@ -1,0 +1,10 @@
+# Never commit real WireGuard configs or secrets
+*.conf
+!examples/*.conf.example
+*.key
+profiles.json
+dock-vpn-pins.json
+.vpn-spaces-backup/
+__pycache__/
+*.pyc
+.DS_Store

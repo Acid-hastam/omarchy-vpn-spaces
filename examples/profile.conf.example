@@ -1,0 +1,14 @@
+# Example WireGuard .conf input for `omarchy-vpn-spaces install --conf profile.conf`
+# Replace all placeholder values with your own WireGuard tunnel details.
+
+[Interface]
+PrivateKey = REPLACE_WITH_YOUR_PRIVATE_KEY
+Address = 10.0.0.2/24
+DNS = 1.1.1.1, 1.0.0.1
+MTU = 1280
+
+[Peer]
+PublicKey = REPLACE_WITH_PEER_PUBLIC_KEY
+Endpoint = vpn.example.com:51820
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 10
