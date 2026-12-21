@@ -67,7 +67,11 @@ BarWidget {
     for (var i = 0; i < root.profiles.length; i++) slugs.push(root.profiles[i].profile)
     statusBuf = ""
     var script = 'for s in "$@"; do ' +
-      'if [ -e "/var/run/netns/vpn-$s" ]; then ' +
+      'ns="/var/run/netns/vpn-$s"; ' +
+      'if [ ! -e "$ns" ]; then ' +
+      '  case "$s" in turkey) [ -e /var/run/netns/vpn-tr ] && ns=/var/run/netns/vpn-tr ;; germany) [ -e /var/run/netns/vpn-de ] && ns=/var/run/netns/vpn-de ;; esac; ' +
+      'fi; ' +
+      'if [ -e "$ns" ]; then ' +
       '  out=$(sudo -n /usr/local/bin/vpn-netns --profile "$s" status --json 2>/dev/null || true); ' +
       '  if [ -n "$out" ]; then printf "%s\\n" "$out"; ' +
       '  else printf "{\\"profile\\":\\"%s\\",\\"up\\":true,\\"handshake_age_s\\":-1}\\n" "$s"; fi; ' +

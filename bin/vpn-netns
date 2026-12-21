@@ -61,6 +61,25 @@ if ! [[ "$PROFILE" =~ ^[a-z0-9][a-z0-9_-]{0,11}$ ]]; then
     exit 1
 fi
 
+# Preserve legacy v1.x namespace/interface names when already active on the host
+# (prevents duplicate vpn-turkey/vpn-tr tunnels sharing the same WireGuard key).
+if [[ -z "${NS_NAME:-}" ]]; then
+    case "$PROFILE" in
+        turkey)
+            if [[ -e /var/run/netns/vpn-tr && ! -e /var/run/netns/vpn-turkey ]]; then
+                NS_NAME="vpn-tr"
+                WG_IFACE="${WG_IFACE:-wg-tr}"
+            fi
+            ;;
+        germany)
+            if [[ -e /var/run/netns/vpn-de && ! -e /var/run/netns/vpn-germany ]]; then
+                NS_NAME="vpn-de"
+                WG_IFACE="${WG_IFACE:-wg-de}"
+            fi
+            ;;
+    esac
+fi
+
 NS_NAME="${NS_NAME:-vpn-${PROFILE}}"
 WG_IFACE="${WG_IFACE:-wg-${PROFILE}}"
 CONF_FILE="${CONFIG_DIR}/${PROFILE}.conf"

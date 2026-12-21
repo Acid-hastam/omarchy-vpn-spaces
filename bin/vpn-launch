@@ -477,6 +477,19 @@ def session_environment() -> dict[str, str]:
     return env
 
 
+def resolve_netns_file(profile_slug: str) -> Path:
+    default_path = Path(f"/var/run/netns/vpn-{profile_slug}")
+    if default_path.exists():
+        return default_path
+    legacy_map = {"turkey": "vpn-tr", "germany": "vpn-de"}
+    legacy = legacy_map.get(profile_slug)
+    if legacy:
+        legacy_path = Path(f"/var/run/netns/{legacy}")
+        if legacy_path.exists():
+            return legacy_path
+    return default_path
+
+
 def launch_in_netns(
     cmd: list[str],
     profile_slug: str,
@@ -484,7 +497,7 @@ def launch_in_netns(
     fast_seed: bool = False,
     route_links: bool = True,
 ) -> None:
-    netns_file = Path(f"/var/run/netns/vpn-{profile_slug}")
+    netns_file = resolve_netns_file(profile_slug)
     env = session_environment()
     settings = load_settings()
     if not fast_seed:

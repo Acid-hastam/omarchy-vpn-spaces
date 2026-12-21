@@ -1078,47 +1078,57 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
 
     if not detected_slugs:
         warn("No configured or active vpn-* namespaces found.")
+    legacy_ns = {"turkey": "vpn-tr", "germany": "vpn-de"}
+    mapped_legacy = set()
     for slug in detected_slugs:
-        ns_up = (netns_dir / f"vpn-{slug}").exists()
+        ns_path = netns_dir / f"vpn-{slug}"
+        if not ns_path.exists() and slug in legacy_ns and (netns_dir / legacy_ns[slug]).exists():
+            ns_path = netns_dir / legacy_ns[slug]
+            mapped_legacy.add(legacy_ns[slug][4:])
+        ns_up = ns_path.exists()
+        ns_label = ns_path.name
         if not ns_up:
-            print(f"  [INFO] vpn-{slug}: DOWN")
+            if slug in mapped_legacy:
+                continue
+            print(f"  [INFO] {ns_label}: DOWN")
             continue
         # Try JSON status first (v2); fall back to legacy text status safely
         res = run(["sudo", "-n", "/usr/local/bin/vpn-netns", "--profile", slug, "status", "--json"], check=False, capture=True)
         if res.returncode == 0 and res.stdout.strip().startswith("{"):
             try:
                 st = json.loads(res.stdout)
+                ns_label = st.get("netns", ns_label)
                 hs = st.get("handshake_age_s", -1)
                 if hs < 0:
-                    warn(f"vpn-{slug}: UP, no handshake yet")
+                    warn(f"{ns_label}: UP, no handshake yet")
                 elif hs > 240:
-                    warn(f"vpn-{slug}: UP, handshake stale ({hs}s ago)")
+                    warn(f"{ns_label}: UP, handshake stale ({hs}s ago)")
                 else:
-                    ok(f"vpn-{slug}: UP, handshake {hs}s ago, endpoint {st.get('endpoint', '?')}")
+                    ok(f"{ns_label}: UP, handshake {hs}s ago, endpoint {st.get('endpoint', '?')}")
                 if st.get("nss_resolve_leak"):
-                    err(f"vpn-{slug}: nsswitch.conf override missing or still contains 'resolve' (DNS leak risk!)")
+                    err(f"{ns_label}: nsswitch.conf override missing or still contains 'resolve' (DNS leak risk!)")
                 else:
-                    ok(f"vpn-{slug}: DNS nsswitch bypass active")
+                    ok(f"{ns_label}: DNS nsswitch bypass active")
                 if st.get("ipv6_disabled"):
-                    ok(f"vpn-{slug}: IPv6 disabled (kill-switch active)")
+                    ok(f"{ns_label}: IPv6 disabled (kill-switch active)")
                 else:
-                    warn(f"vpn-{slug}: IPv6 enabled (ensure tunnel routes IPv6 properly)")
+                    warn(f"{ns_label}: IPv6 enabled (ensure tunnel routes IPv6 properly)")
             except ValueError:
-                warn(f"vpn-{slug}: UP (could not parse status --json)")
+                warn(f"{ns_label}: UP (could not parse status --json)")
         else:
             # Older vpn-netns binary
-            nss = Path(f"/etc/netns/vpn-{slug}/nsswitch.conf")
+            nss = Path(f"/etc/netns/{ns_label}/nsswitch.conf")
             if nss.is_file():
                 try:
                     txt = nss.read_text(encoding="utf-8", errors="ignore")
                     if re.search(r"^hosts:.*\bresolve\b", txt, flags=re.M):
-                        err(f"vpn-{slug}: {nss} still contains 'resolve' (DNS leak risk!)")
+                        err(f"{ns_label}: {nss} still contains 'resolve' (DNS leak risk!)")
                     else:
-                        ok(f"vpn-{slug}: UP, {nss} bypasses systemd-resolved")
+                        ok(f"{ns_label}: UP, {nss} bypasses systemd-resolved")
                 except OSError:
-                    warn(f"vpn-{slug}: UP (unable to read {nss})")
+                    warn(f"{ns_label}: UP (unable to read {nss})")
             else:
-                warn(f"vpn-{slug}: UP, legacy vpn-netns installed (upgrade with 'omarchy-vpn-spaces update')")
+                warn(f"{ns_label}: UP, legacy vpn-netns installed (upgrade with 'omarchy-vpn-spaces update')")
 
     # 5. Host subnet collision check
     print("\n5) Host Subnet Collisions")
