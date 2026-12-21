@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="340" viewBox="0 0 1080 340">
+  <rect width="1080" height="340" rx="18" fill="#111622" stroke="#28334a" stroke-width="1.2"/>
+
+  <text x="540" y="38" text-anchor="middle" font-family="Adwaita Sans, Noto Sans, sans-serif" font-size="18" font-weight="700" fill="#e2e8f0">How Isolation Works</text>
+
+  <!-- Host / PID 1 bottom bar -->
+  <rect x="44" y="256" width="992" height="58" rx="12" fill="#1a2233" stroke="#334155"/>
+  <text x="540" y="282" text-anchor="middle" font-family="JetBrainsMono Nerd Font, monospace" font-size="13.5" font-weight="600" fill="#cbd5e1">Host Network (PID 1 · eno1 / Wi-Fi)</text>
+  <text x="540" y="302" text-anchor="middle" font-family="Adwaita Sans, Noto Sans, sans-serif" font-size="12" fill="#94a3b8">Direct internet for No VPN apps  •  Outer WireGuard UDP sockets anchored here</text>
+
+  <!-- Box 1: No VPN -->
+  <rect x="44" y="68" width="308" height="148" rx="14" fill="#1a2332" stroke="#475569" stroke-width="1.2"/>
+  <text x="68" y="100" font-family="Adwaita Sans, Noto Sans, sans-serif" font-size="16" font-weight="700" fill="#f1f5f9">No VPN (Host)</text>
+  <text x="68" y="122" font-family="JetBrainsMono Nerd Font, monospace" font-size="12" fill="#94a3b8">Direct ISP · LAN / Overlay OK</text>
+  <line x1="68" y1="138" x2="328" y2="138" stroke="#334155"/>
+  <text x="68" y="164" font-family="Adwaita Sans, Noto Sans, sans-serif" font-size="13.5" fill="#cbd5e1">• Games &amp; LAN tools (PacketRaft)</text>
+  <text x="68" y="188" font-family="Adwaita Sans, Noto Sans, sans-serif" font-size="13.5" fill="#cbd5e1">• Default Terminal &amp; Local apps</text>
+  <line x1="198" y1="216" x2="198" y2="256" stroke="#64748b" stroke-width="2" stroke-dasharray="5,4"/>
+
+  <!-- Box 2: vpn-de -->
+  <rect x="386" y="68" width="308" height="148" rx="14" fill="#132638" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1.2"/>
+  <text x="410" y="100" font-family="Adwaita Sans, Noto Sans, sans-serif" font-size="16" font-weight="700" fill="#e0f2fe">vpn-de (wg-de)</text>
+  <text x="410" y="122" font-family="JetBrainsMono Nerd Font, monospace" font-size="12" fill="#7dd3fc">Isolated DNS · IPv6 Kill-Switch</text>
+  <line x1="410" y1="138" x2="670" y2="138" stroke="#0c4a6e"/>
+  <text x="410" y="164" font-family="Adwaita Sans, Noto Sans, sans-serif" font-size="13.5" fill="#e2e8f0">• Firefox (germany profile)</text>
+  <text x="410" y="188" font-family="Adwaita Sans, Noto Sans, sans-serif" font-size="13.5" fill="#e2e8f0">• Any app launched under VPN DE</text>
+  <line x1="540" y1="216" x2="540" y2="256" stroke="#38bdf8" stroke-width="2.2"/>
+  <rect x="490" y="226" width="100" height="20" rx="6" fill="#111622"/>
+  <text x="540" y="240" text-anchor="middle" font-family="JetBrainsMono Nerd Font, monospace" font-size="10.5" fill="#7dd3fc">encrypted UDP</text>
+
+  <!-- Box 3: vpn-tr -->
+  <rect x="728" y="68" width="308" height="148" rx="14" fill="#122a24" stroke="#34d399" stroke-opacity="0.7" stroke-width="1.2"/>
+  <text x="752" y="100" font-family="Adwaita Sans, Noto Sans, sans-serif" font-size="16" font-weight="700" fill="#d1fae5">vpn-tr (wg-tr)</text>
+  <text x="752" y="122" font-family="JetBrainsMono Nerd Font, monospace" font-size="12" fill="#6ee7b7">Isolated DNS · IPv6 Kill-Switch</text>
+  <line x1="752" y1="138" x2="1012" y2="138" stroke="#065f46"/>
+  <text x="752" y="164" font-family="Adwaita Sans, Noto Sans, sans-serif" font-size="13.5" fill="#e2e8f0">• Telegram, Spotify &amp; Firefox TR</text>
+  <text x="752" y="188" font-family="Adwaita Sans, Noto Sans, sans-serif" font-size="13.5" fill="#e2e8f0">• Links stay inside vpn-tr</text>
+  <line x1="882" y1="216" x2="882" y2="256" stroke="#34d399" stroke-width="2.2"/>
+  <rect x="832" y="226" width="100" height="20" rx="6" fill="#111622"/>
+  <text x="882" y="240" text-anchor="middle" font-family="JetBrainsMono Nerd Font, monospace" font-size="10.5" fill="#6ee7b7">encrypted UDP</text>
+</svg>

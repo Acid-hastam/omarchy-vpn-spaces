@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.acid-hastam.vpn-spaces",
+  "name": "VPN Spaces",
+  "version": "1.0.0",
+  "author": "acid",
+  "description": "Shows active WireGuard VPN namespaces with handshake status and quick controls",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "VPN Spaces",
+    "description": "Status and quick actions for isolated WireGuard VPN namespaces",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

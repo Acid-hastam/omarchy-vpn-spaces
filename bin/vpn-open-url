@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""vpn-open-url — Route clicked http/https links inside the caller's VPN namespace."""
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import urlparse
+
+LAUNCH_BIN = "/usr/local/bin/vpn-launch"
+
+
+def detect_active_profile() -> str | None:
+    env_prof = os.environ.get("VPN_ACTIVE_PROFILE", "").strip().lower()
+    if env_prof and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,11}", env_prof):
+        return env_prof
+
+    netns_dir = Path("/var/run/netns")
+    if not netns_dir.is_dir():
+        return None
+    try:
+        self_ino = Path("/proc/self/ns/net").stat().st_ino
+        for entry in netns_dir.iterdir():
+            if not entry.name.startswith("vpn-"):
+                continue
+            try:
+                if entry.stat().st_ino == self_ino:
+                    return entry.name[4:]
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return None
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("Usage: vpn-open-url <http(s)://url>", file=sys.stderr)
+        return 1
+    url = sys.argv[1].strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        print(f"Refusing non-http(s) URL: {url}", file=sys.stderr)
+        return 1
+
+    profile = detect_active_profile()
+    if profile and os.access(LAUNCH_BIN, os.X_OK):
+        return subprocess.call([LAUNCH_BIN, "--profile", profile, url])
+    return subprocess.call(["xdg-open", url])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

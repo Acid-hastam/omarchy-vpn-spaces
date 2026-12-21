@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # vpn-netns — Manage isolated WireGuard network namespaces ("vpn-<slug>").
 # Each tunnel's outer UDP socket stays bound to PID 1's host namespace while its
-# WireGuard interface, routes, and DNS live exclusively inside its own namespace.
+# WireGuard interface, routes, IPv6 policy, and DNS live exclusively inside its
+# own namespace.
 
 set -euo pipefail
 
+VERSION="2.0.0"
 CONFIG_DIR="/etc/vpn-netns"
 DEFAULT_PROFILE_FILE="${CONFIG_DIR}/default-profile"
+STALE_HANDSHAKE_SECS="${VPN_STALE_HANDSHAKE_SECS:-240}"
 
 resolve_default_profile() {
     if [[ -n "${VPN_PROFILE:-}" ]]; then
@@ -25,6 +28,18 @@ resolve_default_profile() {
     fi
     return 1
 }
+
+if [[ "${1:-}" == "--version" || "${1:-}" == "version" ]]; then
+    printf 'vpn-netns %s\n' "$VERSION"
+    exit 0
+fi
+
+if [[ "${1:-}" == "list-profiles" ]]; then
+    if [[ -d "$CONFIG_DIR" && -r "$CONFIG_DIR" ]]; then
+        find "$CONFIG_DIR" -maxdepth 1 -type f -name '*.conf' -printf '%f\n' | sed 's/\.conf$//' | sort
+    fi
+    exit 0
+fi
 
 PROFILE=""
 if [[ "${1:-}" == "--profile" ]]; then
@@ -53,6 +68,7 @@ ORIG_ARGS=("--profile" "$PROFILE" "$@")
 
 die()  { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
 log()  { printf '[*] %s\n' "$*"; }
+warn() { printf '[WARN] %s\n' "$*" >&2; }
 
 require_root() {
     [[ ${EUID} -eq 0 ]] || die "Must run as root."
@@ -70,65 +86,356 @@ netns_exists() {
     ip netns list | awk '{print $1}' | grep -Fxq "$NS_NAME"
 }
 
-load_conf() {
-    [[ -r "$CONF_FILE" ]] || die "WireGuard profile config not found: $CONF_FILE"
-    # shellcheck disable=SC1090
-    source "$CONF_FILE"
-    [[ -n "${WG_ADDRESS:-}" && -n "${WG_PRIVATE_KEY:-}" && -n "${WG_PEER_PUBKEY:-}" && -n "${WG_ENDPOINT_HOST:-}" && -n "${WG_ENDPOINT_PORT:-}" ]] \
-        || die "Incomplete WireGuard config in $CONF_FILE"
+# Safe key=value parser — never executes shell code from $CONF_FILE.
+WG_ADDRESS=""
+WG_ADDRESS_V6=""
+WG_MTU="1280"
+WG_DNS="1.1.1.1,1.0.0.1"
+WG_PRIVATE_KEY=""
+WG_PEER_PUBKEY=""
+WG_PRESHARED_KEY=""
+WG_ENDPOINT_HOST=""
+WG_ENDPOINT_PORT=""
+WG_ALLOWED_IPS="0.0.0.0/0"
+WG_KEEPALIVE="10"
+
+strip_quotes() {
+    local v="$1"
+    if [[ "$v" == \"*\" && "$v" == *\" && ${#v} -ge 2 ]]; then
+        v="${v:1:${#v}-2}"
+    elif [[ "$v" == \'*\' && "$v" == *\' && ${#v} -ge 2 ]]; then
+        v="${v:1:${#v}-2}"
+    fi
+    printf '%s' "$v"
 }
 
-resolve_ipv4() {
+load_conf() {
+    [[ -r "$CONF_FILE" ]] || die "WireGuard profile config not found: $CONF_FILE"
+
+    local raw_line line key val
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        line="${raw_line%$'\r'}"
+        # Trim leading/trailing whitespace
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        [[ "$line" == *=* ]] || continue
+
+        key="${line%%=*}"
+        val="${line#*=}"
+        key="${key%"${key##*[![:space:]]}"}"
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="$(strip_quotes "$val")"
+
+        case "$key" in
+            WG_ADDRESS)       WG_ADDRESS="$val" ;;
+            WG_ADDRESS_V6)    WG_ADDRESS_V6="$val" ;;
+            WG_MTU)           WG_MTU="$val" ;;
+            WG_DNS)           WG_DNS="$val" ;;
+            WG_PRIVATE_KEY)   WG_PRIVATE_KEY="$val" ;;
+            WG_PEER_PUBKEY)   WG_PEER_PUBKEY="$val" ;;
+            WG_PRESHARED_KEY) WG_PRESHARED_KEY="$val" ;;
+            WG_ENDPOINT_HOST) WG_ENDPOINT_HOST="$val" ;;
+            WG_ENDPOINT_PORT) WG_ENDPOINT_PORT="$val" ;;
+            WG_ALLOWED_IPS)   WG_ALLOWED_IPS="$val" ;;
+            WG_KEEPALIVE)     WG_KEEPALIVE="$val" ;;
+            *) warn "Ignoring unknown key '$key' in $CONF_FILE" ;;
+        esac
+    done < "$CONF_FILE"
+
+    # Support comma-separated v4+v6 in WG_ADDRESS (backward compatibility)
+    if [[ "$WG_ADDRESS" == *","* ]]; then
+        local addr_v4="" addr_item
+        IFS=',' read -ra addr_items <<< "$WG_ADDRESS"
+        for addr_item in "${addr_items[@]}"; do
+            addr_item="${addr_item// /}"
+            [[ -z "$addr_item" ]] && continue
+            if [[ "$addr_item" == *:* ]]; then
+                [[ -z "$WG_ADDRESS_V6" ]] && WG_ADDRESS_V6="$addr_item"
+            else
+                [[ -z "$addr_v4" ]] && addr_v4="$addr_item"
+            fi
+        done
+        WG_ADDRESS="$addr_v4"
+    fi
+
+    [[ -n "$WG_ADDRESS" || -n "$WG_ADDRESS_V6" ]] || die "Missing WG_ADDRESS in $CONF_FILE"
+    [[ -n "$WG_PRIVATE_KEY" && -n "$WG_PEER_PUBKEY" && -n "$WG_ENDPOINT_HOST" && -n "$WG_ENDPOINT_PORT" ]] \
+        || die "Incomplete WireGuard config in $CONF_FILE"
+
+    if ! [[ "$WG_ENDPOINT_PORT" =~ ^[0-9]+$ ]] || (( WG_ENDPOINT_PORT < 1 || WG_ENDPOINT_PORT > 65535 )); then
+        die "Invalid WG_ENDPOINT_PORT '$WG_ENDPOINT_PORT' in $CONF_FILE"
+    fi
+    if [[ -n "$WG_MTU" ]]; then
+        if ! [[ "$WG_MTU" =~ ^[0-9]+$ ]] || (( WG_MTU < 576 || WG_MTU > 9000 )); then
+            die "Invalid WG_MTU '$WG_MTU' in $CONF_FILE (expected 576..9000)"
+        fi
+    fi
+    if ! [[ "$WG_KEEPALIVE" =~ ^[0-9]+$ ]]; then
+        die "Invalid WG_KEEPALIVE '$WG_KEEPALIVE' in $CONF_FILE"
+    fi
+}
+
+resolve_endpoint_ip() {
     local host="$1"
-    if [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    if [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$host" == *:* ]]; then
         printf '%s\n' "$host"
         return 0
     fi
-    local ip
+    local ip=""
     ip="$(getent ahostsv4 "$host" | awk 'NR==1 {print $1}' || true)"
     if [[ -z "$ip" ]]; then
-        ip="$(python3 -c "import socket,sys; print(socket.gethostbyname(sys.argv[1]))" "$host" 2>/dev/null || true)"
+        ip="$(python3 - "$host" <<'PY' 2>/dev/null || true
+import socket, sys
+for fam in (socket.AF_INET, socket.AF_INET6):
+    try:
+        info = socket.getaddrinfo(sys.argv[1], None, fam, socket.SOCK_DGRAM)
+        if info:
+            print(info[0][4][0])
+            break
+    except OSError:
+        pass
+PY
+)"
     fi
     [[ -n "$ip" ]] || die "Could not resolve endpoint host: $host"
     printf '%s\n' "$ip"
 }
 
+format_endpoint() {
+    local ip="$1" port="$2"
+    if [[ "$ip" == *:* ]]; then
+        printf '[%s]:%s\n' "$ip" "$port"
+    else
+        printf '%s:%s\n' "$ip" "$port"
+    fi
+}
+
+latest_handshake_age() {
+    local ts now
+    ts="$(ip netns exec "$NS_NAME" wg show "$WG_IFACE" latest-handshakes 2>/dev/null | awk 'NR==1 {print $2}' || true)"
+    if [[ -z "$ts" || ! "$ts" =~ ^[0-9]+$ || "$ts" -eq 0 ]]; then
+        printf '%s\n' "-1"
+        return 0
+    fi
+    now="$(date +%s)"
+    if (( now >= ts )); then
+        printf '%s\n' "$(( now - ts ))"
+    else
+        printf '%s\n' "0"
+    fi
+}
+
+current_endpoint() {
+    ip netns exec "$NS_NAME" wg show "$WG_IFACE" endpoints 2>/dev/null | awk 'NR==1 {print $2}' || true
+}
+
+check_subnet_collisions() {
+    local wg_addr="${1:-$WG_ADDRESS}"
+    [[ -n "$wg_addr" ]] || return 0
+    python3 - "$wg_addr" "$NS_NAME" <<'PY' || true
+import ipaddress, json, subprocess, sys
+
+wg_addr = sys.argv[1]
+ns_name = sys.argv[2]
+try:
+    wg_net = ipaddress.ip_interface(wg_addr).network
+except ValueError:
+    sys.exit(0)
+
+try:
+    res = subprocess.run(["ip", "-4", "-j", "route", "show"], capture_output=True, text=True, check=False)
+    routes = json.loads(res.stdout or "[]")
+except (OSError, ValueError):
+    routes = []
+
+collisions = []
+for r in routes:
+    dst = r.get("dst", "")
+    dev = r.get("dev", "")
+    if not dst or dst == "default" or not dev or dev == "lo":
+        continue
+    try:
+        rnet = ipaddress.ip_network(dst, strict=False)
+    except ValueError:
+        continue
+    if wg_net.overlaps(rnet):
+        collisions.append(f"{rnet} on host iface '{dev}'")
+
+if collisions:
+    print(f"[WARN] Subnet collision detected for {ns_name} ({wg_net}): " + ", ".join(collisions), file=sys.stderr)
+    print("[WARN] Apps on No VPN and this namespace may fail to reach overlapping LAN/overlay peers.", file=sys.stderr)
+PY
+}
+
+has_ipv6_allowed() {
+    [[ "${WG_ALLOWED_IPS:-}" == *:* ]]
+}
+
+has_route_for_family() {
+    local fam="$1"
+    if [[ "$fam" == "4" ]]; then
+        ip -4 -n "$NS_NAME" route show | grep -qF "dev $WG_IFACE"
+    else
+        ip -6 -n "$NS_NAME" route show | grep -qF "dev $WG_IFACE"
+    fi
+}
+
 is_healthy() {
+    local strict="${1:-0}"
     netns_exists || return 1
     ip -n "$NS_NAME" link show dev "$WG_IFACE" &>/dev/null || return 1
-    ip -n "$NS_NAME" route show default | grep -qF "dev $WG_IFACE" || return 1
+    if [[ -n "$WG_ADDRESS" ]] || ! has_ipv6_allowed; then
+        has_route_for_family 4 || return 1
+    fi
+    if [[ -n "$WG_ADDRESS_V6" ]] && has_ipv6_allowed; then
+        has_route_for_family 6 || return 1
+    fi
+
+    if [[ "$strict" == "1" ]]; then
+        local hs_age
+        hs_age="$(latest_handshake_age)"
+        if (( hs_age < 0 || hs_age > STALE_HANDSHAKE_SECS )); then
+            return 2
+        fi
+    fi
     return 0
 }
 
+apply_ipv6_policy() {
+    if [[ -n "$WG_ADDRESS_V6" ]]; then
+        ip netns exec "$NS_NAME" sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.lo.disable_ipv6=0 || true
+    else
+        # Explicit IPv6 kill-switch when tunnel carries no IPv6 address
+        ip netns exec "$NS_NAME" sysctl -qw net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 net.ipv6.conf.lo.disable_ipv6=1 || true
+    fi
+}
+
+add_tunnel_routes() {
+    local allowed_v4_default=0 allowed_v6_default=0
+    local -a v4_prefixes=() v6_prefixes=()
+    local item
+    IFS=',' read -ra allowed_list <<< "${WG_ALLOWED_IPS:-0.0.0.0/0}"
+    for item in "${allowed_list[@]}"; do
+        item="${item// /}"
+        [[ -z "$item" ]] && continue
+        if [[ "$item" == "0.0.0.0/0" ]]; then
+            allowed_v4_default=1
+        elif [[ "$item" == "::/0" ]]; then
+            allowed_v6_default=1
+        elif [[ "$item" == *:* ]]; then
+            v6_prefixes+=("$item")
+        else
+            v4_prefixes+=("$item")
+        fi
+    done
+
+    if [[ -n "$WG_ADDRESS" ]]; then
+        if (( allowed_v4_default )); then
+            ip -4 -n "$NS_NAME" route add default dev "$WG_IFACE"
+        elif (( ${#v4_prefixes[@]} > 0 )); then
+            local p
+            for p in "${v4_prefixes[@]}"; do
+                ip -4 -n "$NS_NAME" route replace "$p" dev "$WG_IFACE"
+            done
+        else
+            ip -4 -n "$NS_NAME" route add default dev "$WG_IFACE"
+        fi
+    fi
+
+    if [[ -n "$WG_ADDRESS_V6" ]]; then
+        if (( allowed_v6_default )); then
+            ip -6 -n "$NS_NAME" route add default dev "$WG_IFACE"
+        elif (( ${#v6_prefixes[@]} > 0 )); then
+            local p6
+            for p6 in "${v6_prefixes[@]}"; do
+                ip -6 -n "$NS_NAME" route replace "$p6" dev "$WG_IFACE"
+            done
+        fi
+    fi
+}
+
 attach_wg_iface() {
-    local endpoint_ip="$1"
+    local endpoint_str="$1"
     ip link add dev "$WG_IFACE" type wireguard
-    if [[ -n "${WG_PRESHARED_KEY:-}" ]]; then
+    if [[ -n "$WG_PRESHARED_KEY" ]]; then
         wg set "$WG_IFACE" \
             private-key <(printf '%s\n' "$WG_PRIVATE_KEY") \
             peer "$WG_PEER_PUBKEY" \
             preshared-key <(printf '%s\n' "$WG_PRESHARED_KEY") \
-            endpoint "${endpoint_ip}:${WG_ENDPOINT_PORT}" \
+            endpoint "$endpoint_str" \
             allowed-ips "${WG_ALLOWED_IPS:-0.0.0.0/0}" \
             persistent-keepalive "${WG_KEEPALIVE:-10}"
     else
         wg set "$WG_IFACE" \
             private-key <(printf '%s\n' "$WG_PRIVATE_KEY") \
             peer "$WG_PEER_PUBKEY" \
-            endpoint "${endpoint_ip}:${WG_ENDPOINT_PORT}" \
+            endpoint "$endpoint_str" \
             allowed-ips "${WG_ALLOWED_IPS:-0.0.0.0/0}" \
             persistent-keepalive "${WG_KEEPALIVE:-10}"
     fi
 
     ip link set "$WG_IFACE" netns "$NS_NAME"
 
+    apply_ipv6_policy
     ip -n "$NS_NAME" link set lo up
-    if [[ -n "${WG_MTU:-}" ]]; then
+    if [[ -n "$WG_MTU" ]]; then
         ip -n "$NS_NAME" link set dev "$WG_IFACE" mtu "$WG_MTU"
     fi
-    ip -n "$NS_NAME" addr add "$WG_ADDRESS" dev "$WG_IFACE"
+    if [[ -n "$WG_ADDRESS" ]]; then
+        ip -n "$NS_NAME" addr add "$WG_ADDRESS" dev "$WG_IFACE"
+    fi
+    if [[ -n "$WG_ADDRESS_V6" ]]; then
+        ip -6 -n "$NS_NAME" addr add "$WG_ADDRESS_V6" dev "$WG_IFACE"
+    fi
     ip -n "$NS_NAME" link set dev "$WG_IFACE" up
-    ip -n "$NS_NAME" route add default dev "$WG_IFACE"
+    add_tunnel_routes
+}
+
+write_netns_dns() {
+    mkdir -p "/etc/netns/${NS_NAME}"
+    : > "/etc/netns/${NS_NAME}/resolv.conf"
+    local dns
+    IFS=',' read -ra dns_list <<< "${WG_DNS:-1.1.1.1,1.0.0.1}"
+    for dns in "${dns_list[@]}"; do
+        dns="${dns// /}"
+        [[ -z "$dns" ]] && continue
+        # Skip IPv6 nameservers if IPv6 is disabled in this namespace
+        if [[ "$dns" == *:* && -z "$WG_ADDRESS_V6" ]]; then
+            continue
+        fi
+        printf 'nameserver %s\n' "$dns" >> "/etc/netns/${NS_NAME}/resolv.conf"
+    done
+    if [[ ! -s "/etc/netns/${NS_NAME}/resolv.conf" ]]; then
+        printf 'nameserver 1.1.1.1\nnameserver 1.0.0.1\n' > "/etc/netns/${NS_NAME}/resolv.conf"
+    fi
+
+    # Bypass systemd-resolved socket on /run so glibc inside the namespace uses
+    # /etc/netns/<ns>/resolv.conf over WireGuard instead of the host ISP DNS.
+    if [[ -f /etc/nsswitch.conf ]]; then
+        sed -E \
+            's/[[:space:]]+resolve([[:space:]]+\[[^]]*\])?//g; s/(hosts:[[:space:]]*)resolve([[:space:]]+\[[^]]*\])?[[:space:]]*/\1/g' \
+            /etc/nsswitch.conf > "/etc/netns/${NS_NAME}/nsswitch.conf"
+    fi
+}
+
+refresh_endpoint_if_stale() {
+    local hs_age
+    hs_age="$(latest_handshake_age)"
+    if (( hs_age >= 0 && hs_age <= STALE_HANDSHAKE_SECS )); then
+        return 0
+    fi
+    # Do not tear down the namespace (would kill active apps).
+    # Only update the peer endpoint in-place if DNS resolved to a new IP.
+    local new_ip new_ep cur_ep
+    new_ip="$(resolve_endpoint_ip "$WG_ENDPOINT_HOST" 2>/dev/null || true)"
+    [[ -n "$new_ip" ]] || return 0
+    new_ep="$(format_endpoint "$new_ip" "$WG_ENDPOINT_PORT")"
+    cur_ep="$(current_endpoint)"
+    if [[ -n "$cur_ep" && "$cur_ep" != "$new_ep" ]]; then
+        log "Refreshing stale endpoint for '$NS_NAME': $cur_ep -> $new_ep"
+        ip netns exec "$NS_NAME" wg set "$WG_IFACE" peer "$WG_PEER_PUBKEY" endpoint "$new_ep" || true
+    fi
 }
 
 cmd_up() {
@@ -139,36 +446,32 @@ cmd_up() {
         cmd_down >/dev/null 2>&1 || true
     fi
 
-    local endpoint_ip
-    endpoint_ip="$(resolve_ipv4 "$WG_ENDPOINT_HOST")"
+    check_subnet_collisions "$WG_ADDRESS"
 
-    log "Creating network namespace '$NS_NAME' with WireGuard '$PROFILE' ($endpoint_ip:$WG_ENDPOINT_PORT)..."
+    local endpoint_ip endpoint_str
+    endpoint_ip="$(resolve_endpoint_ip "$WG_ENDPOINT_HOST")"
+    endpoint_str="$(format_endpoint "$endpoint_ip" "$WG_ENDPOINT_PORT")"
+
+    log "Creating network namespace '$NS_NAME' with WireGuard '$PROFILE' ($endpoint_str)..."
     ip netns add "$NS_NAME"
-    attach_wg_iface "$endpoint_ip"
-
-    mkdir -p "/etc/netns/${NS_NAME}"
-    : > "/etc/netns/${NS_NAME}/resolv.conf"
-    IFS=',' read -ra dns_list <<< "${WG_DNS:-1.1.1.1,1.0.0.1}"
-    for dns in "${dns_list[@]}"; do
-        dns="${dns// /}"
-        [[ -n "$dns" ]] && printf 'nameserver %s\n' "$dns" >> "/etc/netns/${NS_NAME}/resolv.conf"
-    done
-
-    # Bypass systemd-resolved socket on /run so glibc inside the namespace uses
-    # /etc/netns/<ns>/resolv.conf over WireGuard instead of the host ISP DNS.
-    if [[ -f /etc/nsswitch.conf ]]; then
-        sed -E 's/resolve[[:space:]]+\[!UNAVAIL=return\][[:space:]]*//g; s/[[:space:]]+resolve([[:space:]]|$)/\1/g' \
-            /etc/nsswitch.conf > "/etc/netns/${NS_NAME}/nsswitch.conf"
-    fi
+    attach_wg_iface "$endpoint_str"
+    write_netns_dns
 
     log "Namespace '$NS_NAME' is up."
 }
 
 cmd_ensure() {
     require_root
-    if is_healthy; then
+    load_conf
+    if is_healthy 0; then
+        refresh_endpoint_if_stale
         return 0
     fi
+    cmd_up
+}
+
+cmd_restart() {
+    require_root
     cmd_up
 }
 
@@ -182,21 +485,123 @@ cmd_down() {
     log "Namespace '$NS_NAME' removed."
 }
 
+cmd_health() {
+    require_root
+    load_conf
+    if is_healthy 1; then
+        printf 'OK (%s, handshake %ss ago)\n' "$NS_NAME" "$(latest_handshake_age)"
+        return 0
+    else
+        local rc=$?
+        if (( rc == 2 )); then
+            local age
+            age="$(latest_handshake_age)"
+            printf 'STALE (%s, handshake_age=%s)\n' "$NS_NAME" "$age"
+            return 2
+        fi
+        printf 'DOWN (%s)\n' "$NS_NAME"
+        return 1
+    fi
+}
+
 cmd_status() {
     require_root
-    if ! netns_exists; then
+    local json_mode=0 do_check=0 arg
+    for arg in "$@"; do
+        case "$arg" in
+            --json) json_mode=1 ;;
+            --check) do_check=1 ;;
+        esac
+    done
+
+    load_conf 2>/dev/null || true
+
+    local up=0 hs_age=-1 ep="" ipv6_disabled="" nss_leak=0
+    if netns_exists; then
+        up=1
+        hs_age="$(latest_handshake_age)"
+        ep="$(current_endpoint)"
+        ipv6_disabled="$(ip netns exec "$NS_NAME" sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo "")"
+        if [[ -f "/etc/netns/${NS_NAME}/nsswitch.conf" ]] && grep -Eq '^hosts:.*\bresolve\b' "/etc/netns/${NS_NAME}/nsswitch.conf"; then
+            nss_leak=1
+        elif [[ ! -f "/etc/netns/${NS_NAME}/nsswitch.conf" ]]; then
+            nss_leak=1
+        fi
+    fi
+
+    if (( json_mode )); then
+        python3 - "$PROFILE" "$NS_NAME" "$WG_IFACE" "$up" "$hs_age" "$ep" "$ipv6_disabled" "$nss_leak" "$VERSION" <<'PY'
+import json, sys
+profile, ns, iface, up, hs_age, ep, ipv6_dis, nss_leak, ver = sys.argv[1:]
+print(json.dumps({
+    "version": ver,
+    "profile": profile,
+    "netns": ns,
+    "iface": iface,
+    "up": up == "1",
+    "handshake_age_s": int(hs_age) if hs_age.lstrip("-").isdigit() else -1,
+    "endpoint": ep,
+    "ipv6_disabled": ipv6_dis == "1",
+    "nss_resolve_leak": nss_leak == "1",
+}))
+PY
+        (( up )) && return 0 || return 1
+    fi
+
+    if (( ! up )); then
         printf 'Namespace "%s" (%s) is DOWN.\n' "$NS_NAME" "$PROFILE"
         return 1
     fi
-    printf '=== Namespace: %s (%s) ===\n' "$NS_NAME" "$PROFILE"
+
+    printf '=== Namespace: %s (%s) [vpn-netns %s] ===\n' "$NS_NAME" "$PROFILE" "$VERSION"
     ip -n "$NS_NAME" -br addr
     printf '\n--- WireGuard ---\n'
     ip netns exec "$NS_NAME" wg show "$WG_IFACE" || true
+    if (( hs_age >= 0 )); then
+        printf 'Handshake age: %ss' "$hs_age"
+        if (( hs_age > STALE_HANDSHAKE_SECS )); then
+            printf ' [STALE > %ss]' "$STALE_HANDSHAKE_SECS"
+        fi
+        printf '\n'
+    else
+        printf 'Handshake age: none yet\n'
+    fi
     printf '\n--- Routes ---\n'
     ip -n "$NS_NAME" route show
+    if [[ "$ipv6_disabled" == "1" ]]; then
+        printf 'IPv6 policy: DISABLED (kill-switch active)\n'
+    else
+        printf 'IPv6 policy: ENABLED\n'
+        ip -6 -n "$NS_NAME" route show 2>/dev/null || true
+    fi
     if [[ -f "/etc/netns/${NS_NAME}/resolv.conf" ]]; then
         printf '\n--- DNS ---\n'
         cat "/etc/netns/${NS_NAME}/resolv.conf"
+    fi
+    if (( nss_leak )); then
+        printf '[WARN] nsswitch.conf override missing or still contains "resolve" (potential DNS leak)!\n'
+    else
+        printf 'NSS resolve bypass: OK (no systemd-resolved leak)\n'
+    fi
+
+    check_subnet_collisions "$WG_ADDRESS"
+
+    if (( do_check )); then
+        printf '\n--- Active Leak / Connectivity Check ---\n'
+        if command -v curl >/dev/null 2>&1; then
+            local ext_ip
+            ext_ip="$(ip netns exec "$NS_NAME" curl -4 -sS --max-time 5 https://icanhazip.com 2>/dev/null | tr -d '[:space:]' || true)"
+            if [[ -n "$ext_ip" ]]; then
+                printf 'Exit IPv4: %s\n' "$ext_ip"
+            else
+                printf 'Exit IPv4: FAILED (timeout or blocked)\n'
+            fi
+            if [[ "$ipv6_disabled" != "1" ]]; then
+                local ext_v6
+                ext_v6="$(ip netns exec "$NS_NAME" curl -6 -sS --max-time 5 https://icanhazip.com 2>/dev/null | tr -d '[:space:]' || true)"
+                printf 'Exit IPv6: %s\n' "${ext_v6:-none/failed}"
+            fi
+        fi
     fi
 }
 
@@ -206,7 +611,12 @@ cmd_exec_user() {
     [[ -n "$target_user" && "$target_user" != "root" ]] || die "exec-user must be invoked via sudo from a non-root user."
     [[ $# -ge 1 ]] || die "Usage: vpn-netns [--profile <slug>] exec-user <command> [args...]"
 
-    is_healthy || cmd_up >/dev/null
+    load_conf
+    if ! is_healthy 0; then
+        cmd_up >/dev/null
+    else
+        refresh_endpoint_if_stale
+    fi
 
     local target_uid target_gid target_home
     target_uid="$(id -u "$target_user")"
@@ -215,6 +625,7 @@ cmd_exec_user() {
 
     unset SUDO_COMMAND SUDO_USER SUDO_UID SUDO_GID SUDO_HOME SUDO_TTY
     export HOME="$target_home" USER="$target_user" LOGNAME="$target_user"
+    export VPN_ACTIVE_PROFILE="$PROFILE"
 
     exec ip netns exec "$NS_NAME" setpriv --reuid="$target_uid" --regid="$target_gid" --init-groups -- "$@"
 }
@@ -222,12 +633,16 @@ cmd_exec_user() {
 case "${1:-}" in
     up)        shift; cmd_up "$@" ;;
     ensure)    shift; cmd_ensure "$@" ;;
+    restart)   shift; cmd_restart "$@" ;;
     down)      shift; cmd_down "$@" ;;
+    health)    shift; cmd_health "$@" ;;
     status)    shift; cmd_status "$@" ;;
     exec-user) shift; cmd_exec_user "$@" ;;
     *)
-        cat <<'EOF'
-Usage: vpn-netns [--profile <slug>] {up|ensure|down|status|exec-user <cmd...>}
+        cat <<EOF
+vpn-netns ${VERSION}
+Usage: vpn-netns [--profile <slug>] {up|ensure|restart|down|health|status [--json] [--check]|exec-user <cmd...>}
+       vpn-netns {list-profiles|version}
 EOF
         exit 1
         ;;

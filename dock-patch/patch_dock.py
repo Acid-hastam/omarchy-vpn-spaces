@@ -4,19 +4,42 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
 
 MARKER = "// omarchy-vpn-spaces-managed"
 TARGETS = ("Dock.qml", "AppGrid.qml", "DockWindow.qml")
+TESTED_OMARCHY_PREFIX = "4."
+
+
+def read_omarchy_version(omarchy_path: Path) -> str:
+    vf = omarchy_path / "version"
+    if vf.is_file():
+        return vf.read_text(encoding="utf-8", errors="ignore").strip()
+    return "unknown"
 
 
 def replace_once(text: str, old: str, new: str, label: str) -> str:
     count = text.count(old)
-    if count != 1:
-        raise RuntimeError(f"Expected 1 occurrence for {label}, found {count}")
-    return text.replace(old, new, 1)
+    if count == 1:
+        return text.replace(old, new, 1)
+    if count > 1:
+        raise RuntimeError(f"Expected 1 occurrence for {label}, found {count} (Omarchy update changed layout)")
+    # Flexible whitespace fallback: match token sequence with arbitrary horizontal/newline whitespace
+    escaped_parts = [re.escape(part) for part in old.split()]
+    if escaped_parts:
+        pattern = r"\s+".join(escaped_parts)
+        matches = list(re.finditer(pattern, text))
+        if len(matches) == 1:
+            m = matches[0]
+            return text[: m.start()] + new + text[m.end() :]
+        raise RuntimeError(
+            f"Expected 1 occurrence for {label}, found 0 exact and {len(matches)} flexible matches "
+            "(Omarchy dock QML may have changed — run 'omarchy-vpn-spaces doctor' after updating)"
+        )
+    raise RuntimeError(f"Expected 1 occurrence for {label}, found {count}")
 
 
 def patch_dock_qml(text: str) -> str:
@@ -567,33 +590,66 @@ def patch_dockwindow_qml(text: str) -> str:
     return text
 
 
-def apply_patch(plugin_dir: Path, omarchy_path: Path) -> None:
+def apply_patch(plugin_dir: Path, omarchy_path: Path, check_only: bool = False) -> None:
+    omarchy_ver = read_omarchy_version(omarchy_path)
+    if omarchy_ver != "unknown" and not omarchy_ver.startswith(TESTED_OMARCHY_PREFIX):
+        print(
+            f"[WARN] Omarchy version '{omarchy_ver}' differs from tested '{TESTED_OMARCHY_PREFIX}x' line.",
+            file=sys.stderr,
+        )
+
+    app_search_js = omarchy_path / "shell" / "services" / "AppSearch.js"
+    if not check_only and not app_search_js.is_file():
+        raise FileNotFoundError(f"Missing required Omarchy file: {app_search_js}")
+
+    local_lib = Path(__file__).resolve().parent / "LocalAppLibrary.qml"
+    if not check_only and not local_lib.is_file():
+        raise FileNotFoundError(f"Missing helper file: {local_lib}")
+
     backup_dir = plugin_dir / ".vpn-spaces-backup"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-
-    for fname in TARGETS:
-        fpath = plugin_dir / fname
-        if not fpath.is_file():
-            raise FileNotFoundError(f"Missing {fpath}")
-        bpath = backup_dir / fname
-        if not bpath.is_file():
-            # Always preserve clean unpatched original
-            content = fpath.read_text(encoding="utf-8")
-            if not content.startswith(MARKER):
-                shutil.copy2(fpath, bpath)
-
-    shutil.copy2(omarchy_path / "shell" / "services" / "AppSearch.js", plugin_dir / "AppSearch.js")
-    shutil.copy2(Path(__file__).resolve().parent / "LocalAppLibrary.qml", plugin_dir / "LocalAppLibrary.qml")
-
     patchers = {
         "Dock.qml": patch_dock_qml,
         "AppGrid.qml": patch_appgrid_qml,
         "DockWindow.qml": patch_dockwindow_qml,
     }
+
+    # Build ALL patched outputs in memory first so a failure never leaves half-patched files.
+    sources: dict[str, str] = {}
+    patched_outputs: dict[str, str] = {}
     for fname, fn in patchers.items():
-        source = (backup_dir / fname).read_text(encoding="utf-8")
-        patched = fn(source)
-        (plugin_dir / fname).write_text(patched, encoding="utf-8")
+        fpath = plugin_dir / fname
+        if not fpath.is_file():
+            raise FileNotFoundError(f"Missing {fpath}")
+        bpath = backup_dir / fname
+        if bpath.is_file():
+            source = bpath.read_text(encoding="utf-8")
+        else:
+            source = fpath.read_text(encoding="utf-8")
+            if source.startswith(MARKER):
+                raise RuntimeError(
+                    f"{fpath} is already patched without a clean backup in {backup_dir}. "
+                    "Re-clone omarchy.dock or restore originals first."
+                )
+        sources[fname] = source
+        patched_outputs[fname] = fn(source)
+
+    if check_only:
+        print(f"OK: patch_dock.py matches all anchors in {plugin_dir} (Omarchy {omarchy_ver}).")
+        return
+
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    for fname, source in sources.items():
+        bpath = backup_dir / fname
+        if not bpath.is_file():
+            bpath.write_text(source, encoding="utf-8")
+
+    shutil.copy2(app_search_js, plugin_dir / "AppSearch.js")
+    shutil.copy2(local_lib, plugin_dir / "LocalAppLibrary.qml")
+
+    for fname, patched in patched_outputs.items():
+        tmp_path = plugin_dir / f".{fname}.vpn-tmp"
+        tmp_path.write_text(patched, encoding="utf-8")
+        os.replace(tmp_path, plugin_dir / fname)
 
 
 def restore_patch(plugin_dir: Path) -> None:
@@ -613,13 +669,17 @@ def restore_patch(plugin_dir: Path) -> None:
 
 def main() -> int:
     if len(sys.argv) < 2 or sys.argv[1] in {"-h", "--help"}:
-        print("Usage: patch_dock.py [--restore] <dock-plugin-dir> [omarchy-path]", file=sys.stderr)
+        print("Usage: patch_dock.py [--restore|--check|--dry-run] <dock-plugin-dir> [omarchy-path]", file=sys.stderr)
         return 1
 
     restore = False
+    check_only = False
     args = sys.argv[1:]
     if args[0] == "--restore":
         restore = True
+        args = args[1:]
+    elif args[0] in {"--check", "--dry-run"}:
+        check_only = True
         args = args[1:]
 
     if not args:
@@ -633,7 +693,11 @@ def main() -> int:
         restore_patch(plugin_dir)
         return 0
 
-    apply_patch(plugin_dir, omarchy_path)
+    try:
+        apply_patch(plugin_dir, omarchy_path, check_only=check_only)
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

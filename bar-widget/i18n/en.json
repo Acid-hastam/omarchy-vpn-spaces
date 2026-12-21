@@ -1,0 +1,18 @@
+{
+  "title": "VPN Spaces",
+  "noProfiles": "No VPN profiles configured.",
+  "tooltipIdle": "VPN Spaces — no namespaces active",
+  "tooltipActive": {
+    "one": "VPN Spaces — %1 active namespace",
+    "other": "VPN Spaces — %1 active namespaces"
+  },
+  "statusUp": "UP",
+  "statusDown": "DOWN",
+  "handshakeNone": "No handshake",
+  "handshakeAgo": "Handshake %1s ago",
+  "actionUp": "Start",
+  "actionRestart": "Restart",
+  "actionDown": "Stop",
+  "actionIpInfo": "IP Info",
+  "actionRefresh": "Refresh"
+}

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""omarchy-vpn-spaces — Setup and manage per-app WireGuard VPN namespaces for Omarchy."""
+"""omarchy-vpn-spaces — Setup, diagnose, and manage per-app WireGuard VPN namespaces for Omarchy."""
 
 from __future__ import annotations
 
 import argparse
-import configparser
 import getpass
+import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -14,23 +15,48 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+VERSION = "2.0.0"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BIN_DIR = REPO_ROOT / "bin"
 DOCK_PATCH_SCRIPT = REPO_ROOT / "dock-patch" / "patch_dock.py"
+BAR_WIDGET_SRC = REPO_ROOT / "bar-widget"
 
-CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "omarchy" / "vpn-spaces"
+XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+XDG_STATE_HOME = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+CONFIG_DIR = XDG_CONFIG_HOME / "omarchy" / "vpn-spaces"
 PROFILES_JSON = CONFIG_DIR / "profiles.json"
-OMARCHY_PLUGINS_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "omarchy" / "plugins"
-HYPR_BINDINGS = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "hypr" / "bindings.lua"
+SETTINGS_JSON = CONFIG_DIR / "settings.json"
+PINS_JSON = XDG_STATE_HOME / "omarchy" / "dock-vpn-pins.json"
+VPN_PROFILES_DATA_DIR = Path.home() / ".local" / "share" / "vpn-profiles"
+OMARCHY_PLUGINS_DIR = XDG_CONFIG_HOME / "omarchy" / "plugins"
+HYPR_BINDINGS = XDG_CONFIG_HOME / "hypr" / "bindings.lua"
 LOCAL_BIN = Path.home() / ".local" / "bin"
 BASHRC_PATH = Path.home() / ".bashrc"
 
 BASHRC_START = "# >>> omarchy-vpn-spaces ip-info >>>"
 BASHRC_END = "# <<< omarchy-vpn-spaces ip-info <<<"
 HYPR_MARKER = "-- managed-by: omarchy-vpn-spaces"
+
+REQUIRED_DEPS = [
+    ("ip", "iproute2"),
+    ("wg", "wireguard-tools"),
+    ("nsenter", "util-linux"),
+    ("setpriv", "util-linux"),
+    ("python3", "python"),
+    ("sudo", "sudo"),
+]
+OPTIONAL_DEPS = [
+    ("nmcli", "networkmanager"),
+    ("curl", "curl"),
+    ("wl-paste", "wl-clipboard"),
+    ("zbarimg", "zbar"),
+    ("jq", "jq"),
+    ("omarchy", "omarchy"),
+]
 
 COUNTRY_CODES = {
     "turkey": "TR",
@@ -75,6 +101,8 @@ class WgProfile:
     endpoint_port: str
     allowed_ips: str
     keepalive: str
+    address_v6: str = ""
+    extra_peers: list[dict[str, str]] = field(default_factory=list)
     nm_name: str | None = None
 
 
@@ -91,6 +119,17 @@ def suggest_label(name: str, slug: str) -> str:
         return f"VPN {COUNTRY_CODES[key]}"
     short = re.sub(r"[^A-Za-z0-9]+", "", name).upper()[:4] or slug.upper()[:4]
     return f"VPN {short}"
+
+
+def sha256_file(path: Path) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
 
 
 def run(cmd: list[str], check: bool = True, capture: bool = False) -> subprocess.CompletedProcess[str]:
@@ -113,46 +152,139 @@ def escalate(shell_script: str, reason: str) -> None:
     run(["pkexec", *cmd])
 
 
-def parse_wg_ini(path: Path, display_name: str | None = None) -> WgProfile | None:
-    cp = configparser.ConfigParser(interpolation=None)
-    try:
-        cp.read(path, encoding="utf-8")
-    except (OSError, configparser.Error):
-        return None
-    if "Interface" not in cp or "Peer" not in cp:
-        return None
-    iface = cp["Interface"]
-    peer = cp["Peer"]
+def check_dependencies(quiet: bool = False) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    missing_req = [(cmd, pkg) for cmd, pkg in REQUIRED_DEPS if not shutil.which(cmd)]
+    missing_opt = [(cmd, pkg) for cmd, pkg in OPTIONAL_DEPS if not shutil.which(cmd)]
+    if not quiet:
+        if missing_req:
+            print("[ERROR] Missing required tools:", ", ".join(f"{c} ({p})" for c, p in missing_req), file=sys.stderr)
+        if missing_opt:
+            print("[INFO] Optional tools not found:", ", ".join(f"{c} ({p})" for c, p in missing_opt))
+    return missing_req, missing_opt
 
-    priv = iface.get("PrivateKey", "").strip()
-    addr = iface.get("Address", "").split(",")[0].strip()
-    dns = iface.get("DNS", "1.1.1.1,1.0.0.1").strip()
-    mtu = iface.get("MTU", "1280").strip() or "1280"
-    pub = peer.get("PublicKey", "").strip()
-    psk = peer.get("PresharedKey", "").strip()
-    ep = peer.get("Endpoint", "").strip()
-    allowed = peer.get("AllowedIPs", "0.0.0.0/0").strip()
-    keepalive = peer.get("PersistentKeepalive", "10").strip() or "10"
 
-    if not (priv and addr and pub and ":" in ep):
+def split_addresses(raw_addr: str) -> tuple[str, str]:
+    v4 = ""
+    v6 = ""
+    for item in raw_addr.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" in item:
+            if not v6:
+                v6 = item
+        else:
+            if not v4:
+                v4 = item
+    return v4, v6
+
+
+def parse_endpoint(ep: str) -> tuple[str, str] | None:
+    ep = ep.strip()
+    if not ep:
         return None
-    ep_host, ep_port = ep.rsplit(":", 1)
-    name = display_name or path.stem
+    if ep.startswith("["):
+        m = re.fullmatch(r"\[([^\]]+)\]:(\d+)", ep)
+        if not m:
+            return None
+        return m.group(1), m.group(2)
+    if ":" not in ep:
+        return None
+    host, port = ep.rsplit(":", 1)
+    if not host or not port.isdigit():
+        return None
+    return host.strip(), port.strip()
+
+
+def parse_wg_text(text: str, name: str, source: str) -> WgProfile | None:
+    """Parse a WireGuard INI config supporting comments, IPv4+IPv6 addresses, and multiple [Peer] blocks."""
+    iface: dict[str, str] = {}
+    peers: list[dict[str, str]] = []
+    cur_section: str | None = None
+    cur_peer: dict[str, str] | None = None
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        # Strip inline comments preceded by whitespace
+        line = re.sub(r"\s+[#;].*$", "", line).strip()
+        if line.startswith("[") and line.endswith("]"):
+            sec = line[1:-1].strip().lower()
+            if sec == "interface":
+                cur_section = "interface"
+                cur_peer = None
+            elif sec == "peer":
+                cur_section = "peer"
+                cur_peer = {}
+                peers.append(cur_peer)
+            else:
+                cur_section = None
+                cur_peer = None
+            continue
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip().lower()
+        val = v.strip()
+        if cur_section == "interface":
+            if key in iface and key in {"address", "dns"}:
+                iface[key] = f"{iface[key]}, {val}"
+            else:
+                iface[key] = val
+        elif cur_section == "peer" and cur_peer is not None:
+            if key in cur_peer and key == "allowedips":
+                cur_peer[key] = f"{cur_peer[key]}, {val}"
+            else:
+                cur_peer[key] = val
+
+    if not iface or not peers:
+        return None
+
+    priv = iface.get("privatekey", "").strip()
+    addr_v4, addr_v6 = split_addresses(iface.get("address", ""))
+    dns = iface.get("dns", "1.1.1.1,1.0.0.1").strip()
+    mtu = iface.get("mtu", "1280").strip() or "1280"
+
+    # Prefer first peer that has a valid Endpoint + PublicKey
+    primary_peer = None
+    extra_peers: list[dict[str, str]] = []
+    for p in peers:
+        parsed_ep = parse_endpoint(p.get("endpoint", ""))
+        if primary_peer is None and p.get("publickey", "").strip() and parsed_ep:
+            primary_peer = (p, parsed_ep)
+        else:
+            extra_peers.append(p)
+
+    if not priv or not (addr_v4 or addr_v6) or primary_peer is None:
+        return None
+
+    peer, (ep_host, ep_port) = primary_peer
     return WgProfile(
         name=name,
         slug=slugify(name),
-        source=str(path),
-        address=addr,
+        source=source,
+        address=addr_v4,
+        address_v6=addr_v6,
         dns=dns,
         mtu=mtu,
         private_key=priv,
-        preshared_key=psk,
-        peer_pubkey=pub,
-        endpoint_host=ep_host.strip("[]"),
+        preshared_key=peer.get("presharedkey", "").strip(),
+        peer_pubkey=peer.get("publickey", "").strip(),
+        endpoint_host=ep_host,
         endpoint_port=ep_port,
-        allowed_ips=allowed,
-        keepalive=keepalive,
+        allowed_ips=peer.get("allowedips", "0.0.0.0/0").strip() or "0.0.0.0/0",
+        keepalive=peer.get("persistentkeepalive", "10").strip() or "10",
+        extra_peers=extra_peers,
     )
+
+
+def parse_wg_ini(path: Path, display_name: str | None = None) -> WgProfile | None:
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return parse_wg_text(content, display_name or path.stem, str(path))
 
 
 def discover_nm_profiles() -> list[WgProfile]:
@@ -170,58 +302,93 @@ def discover_nm_profiles() -> list[WgProfile]:
         if ctype.strip() != "wireguard":
             continue
 
-        def nm_val(field: str) -> str:
-            out = run(["nmcli", "-g", field, "-s", "connection", "show", name], check=False, capture=True)
+        def nm_val(field_name: str) -> str:
+            out = run(["nmcli", "-g", field_name, "-s", "connection", "show", name], check=False, capture=True)
             return out.stdout.strip() if out.returncode == 0 else ""
 
         priv = nm_val("wireguard.private-key")
-        addr = nm_val("ipv4.addresses").split(",")[0].strip()
+        addr_v4, _ = split_addresses(nm_val("ipv4.addresses"))
+        _, addr_v6 = split_addresses(nm_val("ipv6.addresses"))
         dns = nm_val("ipv4.dns") or "1.1.1.1,1.0.0.1"
         mtu = nm_val("wireguard.mtu")
         if not mtu or mtu == "0":
             mtu = "1280"
         peers_raw = nm_val("wireguard.peers").replace("\\:", ":")
-        if not (priv and addr and peers_raw):
+        if not (priv and (addr_v4 or addr_v6) and peers_raw):
             continue
 
-        parts = peers_raw.split()
-        pub = parts[0]
-        kv = dict(p.split("=", 1) for p in parts[1:] if "=" in p)
-        ep = kv.get("endpoint", "")
-        if ":" not in ep:
+        # Support multiple comma-separated peers from NetworkManager
+        peer_entries = [pe.strip() for pe in peers_raw.split(",") if pe.strip()]
+        primary = None
+        for pe in peer_entries:
+            parts = pe.split()
+            if not parts:
+                continue
+            pub = parts[0]
+            kv = dict(p.split("=", 1) for p in parts[1:] if "=" in p)
+            parsed_ep = parse_endpoint(kv.get("endpoint", ""))
+            if parsed_ep:
+                primary = (pub, kv, parsed_ep)
+                break
+        if primary is None:
             continue
-        ep_host, ep_port = ep.rsplit(":", 1)
+
+        pub, kv, (ep_host, ep_port) = primary
         found.append(
             WgProfile(
                 name=name,
                 slug=slugify(name),
                 source="NetworkManager",
-                address=addr,
+                address=addr_v4,
+                address_v6=addr_v6,
                 dns=dns,
                 mtu=mtu,
                 private_key=priv,
                 preshared_key=kv.get("preshared-key", ""),
                 peer_pubkey=pub,
-                endpoint_host=ep_host.strip("[]"),
+                endpoint_host=ep_host,
                 endpoint_port=ep_port,
-                allowed_ips=kv.get("allowed-ips", "0.0.0.0/0"),
-                keepalive=kv.get("persistent-keepalive", "10"),
+                allowed_ips=kv.get("allowed-ips", "0.0.0.0/0").replace(";", ","),
+                keepalive=kv.get("persistent-keepalive", "10") or "10",
                 nm_name=name,
             )
         )
     return found
 
 
-def discover_etc_wireguard() -> list[WgProfile]:
+def discover_etc_wireguard(scan_root: bool = False) -> list[WgProfile]:
     wg_dir = Path("/etc/wireguard")
-    if not wg_dir.is_dir() or not os.access(wg_dir, os.R_OK):
-        return []
     profiles: list[WgProfile] = []
-    for conf in sorted(wg_dir.glob("*.conf")):
-        if os.access(conf, os.R_OK):
-            parsed = parse_wg_ini(conf)
-            if parsed:
-                profiles.append(parsed)
+
+    if wg_dir.is_dir() and os.access(wg_dir, os.R_OK):
+        for conf in sorted(wg_dir.glob("*.conf")):
+            if os.access(conf, os.R_OK):
+                parsed = parse_wg_ini(conf)
+                if parsed:
+                    profiles.append(parsed)
+        return profiles
+
+    # On Arch Linux, /etc/wireguard is typically 0700 root:root.
+    if scan_root or os.geteuid() == 0:
+        script = (
+            'for f in /etc/wireguard/*.conf; do '
+            '[ -f "$f" ] || continue; '
+            'printf "===WGFILE:%s===\\n" "$(basename "$f" .conf)"; '
+            'cat "$f"; '
+            'printf "\\n===ENDWGFILE===\\n"; '
+            'done'
+        )
+        cmd = ["bash", "-c", script] if os.geteuid() == 0 else ["sudo", "bash", "-c", script]
+        res = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        if res.returncode == 0 and res.stdout:
+            for block in res.stdout.split("===ENDWGFILE==="):
+                m = re.search(r"===WGFILE:([^\n=]+)===\n(.*)", block, flags=re.S)
+                if not m:
+                    continue
+                stem, body = m.group(1).strip(), m.group(2)
+                parsed = parse_wg_text(body, stem, f"/etc/wireguard/{stem}.conf")
+                if parsed:
+                    profiles.append(parsed)
     return profiles
 
 
@@ -240,8 +407,8 @@ def deduplicate_slugs(profiles: list[WgProfile]) -> list[WgProfile]:
     return profiles
 
 
-def discover_all(extra_confs: list[str] | None = None) -> list[WgProfile]:
-    profiles = discover_nm_profiles() + discover_etc_wireguard()
+def discover_all(extra_confs: list[str] | None = None, scan_root: bool = False) -> list[WgProfile]:
+    profiles = discover_nm_profiles() + discover_etc_wireguard(scan_root=scan_root)
     for conf_str in extra_confs or []:
         parsed = parse_wg_ini(Path(conf_str).expanduser())
         if parsed:
@@ -254,13 +421,16 @@ def discover_all(extra_confs: list[str] | None = None) -> list[WgProfile]:
 def print_discovered(profiles: list[WgProfile]) -> None:
     if not profiles:
         print("No WireGuard profiles found in NetworkManager or readable /etc/wireguard/*.conf.")
+        print("Tip: pass --scan-root to read root-only /etc/wireguard/*.conf, or --conf <file.conf>.")
         return
     print("\nDiscovered WireGuard profiles:")
-    print(f"  {'#':<3} {'Name':<18} {'Slug':<12} {'Source':<16} {'Endpoint':<28} {'Tunnel IP'}")
-    print("  " + "-" * 96)
+    print(f"  {'#':<3} {'Name':<18} {'Slug':<12} {'Source':<18} {'Endpoint':<28} {'Tunnel IP'}")
+    print("  " + "-" * 100)
     for i, p in enumerate(profiles, 1):
         ep = f"{p.endpoint_host}:{p.endpoint_port}"
-        print(f"  {i:<3} {p.name:<18} {p.slug:<12} {p.source:<16} {ep:<28} {p.address}")
+        ip_disp = p.address + (f", {p.address_v6}" if p.address_v6 else "")
+        extra = f" (+{len(p.extra_peers)} peer)" if p.extra_peers else ""
+        print(f"  {i:<3} {p.name:<18} {p.slug:<12} {p.source:<18} {ep:<28} {ip_disp}{extra}")
     print()
 
 
@@ -272,31 +442,42 @@ def prompt_yn(question: str, default: bool = True) -> bool:
     return ans in {"y", "yes"}
 
 
+def sanitize_conf_value(val: str) -> str:
+    return val.replace("\r", "").replace("\n", "").replace('"', "").strip()
+
+
 def render_profile_conf(p: WgProfile, mtu_override: str | None, keepalive_override: str | None) -> str:
-    mtu = mtu_override or p.mtu or "1280"
-    keepalive = keepalive_override or p.keepalive or "10"
+    mtu = sanitize_conf_value(mtu_override or p.mtu or "1280")
+    keepalive = sanitize_conf_value(keepalive_override or p.keepalive or "10")
     lines = [
-        f'WG_ADDRESS="{p.address}"',
+        f'WG_ADDRESS="{sanitize_conf_value(p.address)}"',
         f'WG_MTU="{mtu}"',
-        f'WG_DNS="{p.dns}"',
-        f'WG_PRIVATE_KEY="{p.private_key}"',
-        f'WG_PEER_PUBKEY="{p.peer_pubkey}"',
-        f'WG_ENDPOINT_HOST="{p.endpoint_host}"',
-        f'WG_ENDPOINT_PORT="{p.endpoint_port}"',
-        f'WG_ALLOWED_IPS="{p.allowed_ips}"',
+        f'WG_DNS="{sanitize_conf_value(p.dns)}"',
+        f'WG_PRIVATE_KEY="{sanitize_conf_value(p.private_key)}"',
+        f'WG_PEER_PUBKEY="{sanitize_conf_value(p.peer_pubkey)}"',
+        f'WG_ENDPOINT_HOST="{sanitize_conf_value(p.endpoint_host)}"',
+        f'WG_ENDPOINT_PORT="{sanitize_conf_value(p.endpoint_port)}"',
+        f'WG_ALLOWED_IPS="{sanitize_conf_value(p.allowed_ips)}"',
         f'WG_KEEPALIVE="{keepalive}"',
     ]
+    if p.address_v6:
+        lines.append(f'WG_ADDRESS_V6="{sanitize_conf_value(p.address_v6)}"')
     if p.preshared_key:
-        lines.append(f'WG_PRESHARED_KEY="{p.preshared_key}"')
+        lines.append(f'WG_PRESHARED_KEY="{sanitize_conf_value(p.preshared_key)}"')
     return "\n".join(lines) + "\n"
 
 
 def render_sudoers(username: str, slugs: list[str]) -> str:
     rules = [
+        "/usr/local/bin/vpn-netns version",
+        "/usr/local/bin/vpn-netns list-profiles",
         "/usr/local/bin/vpn-netns ensure",
         "/usr/local/bin/vpn-netns up",
         "/usr/local/bin/vpn-netns down",
+        "/usr/local/bin/vpn-netns restart",
+        "/usr/local/bin/vpn-netns health",
         "/usr/local/bin/vpn-netns status",
+        "/usr/local/bin/vpn-netns status *",
         "/usr/local/bin/vpn-netns exec-user *",
     ]
     for slug in slugs:
@@ -313,6 +494,32 @@ def ensure_cloned_dock() -> Path:
     if not target.is_dir():
         raise RuntimeError(f"Expected cloned dock plugin at {target}, but it was not created.")
     return target
+
+
+def install_bar_widget(enable_on_bar: bool = False) -> Path | None:
+    if not BAR_WIDGET_SRC.is_dir():
+        return None
+    username = getpass.getuser()
+    plugin_id = "io.github.acid-hastam.vpn-spaces"
+    dst = OMARCHY_PLUGINS_DIR / plugin_id
+    dst.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(BAR_WIDGET_SRC, dst, dirs_exist_ok=True)
+    manifest_path = dst / "manifest.json"
+    if manifest_path.is_file():
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        data["id"] = plugin_id
+        data["author"] = username
+        manifest_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    bar_qml = dst / "BarWidget.qml"
+    if bar_qml.is_file():
+        text = bar_qml.read_text(encoding="utf-8")
+        text = text.replace("__PLUGIN_ID__", plugin_id)
+        bar_qml.write_text(text, encoding="utf-8")
+    if shutil.which("omarchy"):
+        run(["omarchy", "plugin", "validate", str(dst)], check=False)
+        if enable_on_bar:
+            run(["omarchy", "bar", "put", plugin_id, "--section", "right"], check=False)
+    return dst
 
 
 def install_ip_info() -> None:
@@ -391,21 +598,148 @@ def remove_terminal_binding() -> None:
             run(["hyprctl", "reload"], check=False)
 
 
+def load_ui_profiles() -> list[dict[str, str]]:
+    if PROFILES_JSON.is_file():
+        try:
+            data = json.loads(PROFILES_JSON.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [x for x in data if isinstance(x, dict) and x.get("profile")]
+        except (OSError, ValueError):
+            pass
+    return []
+
+
+def configured_slugs() -> list[str]:
+    return [str(x["profile"]) for x in load_ui_profiles()]
+
+
+def save_ui_profiles(ui_profiles: list[dict[str, str]]) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    PROFILES_JSON.write_text(json.dumps(ui_profiles, indent=2) + "\n", encoding="utf-8")
+
+
 def cmd_discover(args: argparse.Namespace) -> int:
-    profiles = discover_all(args.conf)
+    scan_root = bool(args.scan_root)
+    if not scan_root and sys.stdin.isatty() and Path("/etc/wireguard").is_dir() and not os.access("/etc/wireguard", os.R_OK):
+        scan_root = prompt_yn("Scan root-only /etc/wireguard/*.conf using sudo?", False)
+    profiles = discover_all(args.conf, scan_root=scan_root)
     print_discovered(profiles)
     return 0
 
 
+def cmd_import(args: argparse.Namespace) -> int:
+    raw_text = ""
+    source_desc = ""
+    default_name = args.name or ""
+
+    if args.clipboard:
+        if not shutil.which("wl-paste"):
+            print("[ERROR] wl-paste not found. Install 'wl-clipboard' first.", file=sys.stderr)
+            return 1
+        res = run(["wl-paste", "--no-newline"], check=False, capture=True)
+        if res.returncode != 0 or not res.stdout.strip():
+            print("[ERROR] Clipboard is empty or could not be read.", file=sys.stderr)
+            return 1
+        raw_text = res.stdout
+        source_desc = "clipboard"
+        default_name = default_name or "imported"
+    elif args.qr:
+        qr_path = Path(args.qr).expanduser()
+        if not qr_path.is_file():
+            print(f"[ERROR] QR image not found: {qr_path}", file=sys.stderr)
+            return 1
+        if not shutil.which("zbarimg"):
+            print("[ERROR] zbarimg not found. Install 'zbar' first.", file=sys.stderr)
+            return 1
+        res = run(["zbarimg", "--raw", "-q", str(qr_path)], check=False, capture=True)
+        if res.returncode != 0 or not res.stdout.strip():
+            print(f"[ERROR] Could not decode a WireGuard QR code from {qr_path}.", file=sys.stderr)
+            return 1
+        raw_text = res.stdout
+        source_desc = f"QR:{qr_path.name}"
+        default_name = default_name or qr_path.stem
+    elif args.file:
+        conf_path = Path(args.file).expanduser()
+        if not conf_path.is_file():
+            print(f"[ERROR] Config file not found: {conf_path}", file=sys.stderr)
+            return 1
+        raw_text = conf_path.read_text(encoding="utf-8")
+        source_desc = str(conf_path)
+        default_name = default_name or conf_path.stem
+    else:
+        print("[ERROR] Provide a <file.conf>, --clipboard, or --qr <image>.", file=sys.stderr)
+        return 1
+
+    profile = parse_wg_text(raw_text, default_name, source_desc)
+    if profile is None:
+        print("[ERROR] Input is not a valid WireGuard configuration ([Interface] + [Peer] required).", file=sys.stderr)
+        return 1
+
+    slug = slugify(args.name or profile.name)
+    profile.slug = slug
+    profile.name = args.name or profile.name
+    label = args.label or suggest_label(profile.name, slug)
+    ip_disp = profile.address + (f", {profile.address_v6}" if profile.address_v6 else "")
+    print(f"Parsed WireGuard profile '{profile.name}' (slug={slug}, label='{label}', endpoint={profile.endpoint_host}:{profile.endpoint_port}, ip={ip_disp})")
+
+    if not args.install:
+        print("Validation OK. Re-run with --install to save it into /etc/vpn-netns/ and profiles.json.")
+        return 0
+
+    existing = load_ui_profiles()
+    slugs = sorted({*(str(x["profile"]) for x in existing), slug})
+    username = getpass.getuser()
+
+    with tempfile.TemporaryDirectory(prefix="omarchy-vpn-import-") as tmp:
+        os.chmod(tmp, 0o700)
+        tmp_path = Path(tmp)
+        conf_tmp = tmp_path / f"{slug}.conf"
+        conf_tmp.write_text(render_profile_conf(profile, args.mtu, args.keepalive), encoding="utf-8")
+        os.chmod(conf_tmp, 0o600)
+
+        sudoers_tmp = tmp_path / "sudoers-vpn-netns"
+        sudoers_tmp.write_text(render_sudoers(username, slugs), encoding="utf-8")
+        run(["visudo", "-cf", str(sudoers_tmp)])
+
+        cmds = [
+            "mkdir -p /etc/vpn-netns && chmod 0700 /etc/vpn-netns",
+            f"install -o root -g root -m 0600 {shlex.quote(str(conf_tmp))} /etc/vpn-netns/{slug}.conf",
+            f"install -o root -g root -m 0440 {shlex.quote(str(sudoers_tmp))} /etc/sudoers.d/vpn-netns",
+            "visudo -cf /etc/sudoers.d/vpn-netns",
+        ]
+        escalate(" && ".join(cmds), f"Import WireGuard profile '{slug}' into omarchy-vpn-spaces")
+
+    updated = [x for x in existing if x.get("profile") != slug]
+    updated.append(
+        {
+            "id": f"vpn-{slug}",
+            "profile": slug,
+            "label": label,
+            "menuLabel": f"VPN ({profile.name})",
+        }
+    )
+    save_ui_profiles(updated)
+    print(f"Imported '{slug}' successfully. Active namespaces were NOT disturbed.")
+    return 0
+
+
 def cmd_install(args: argparse.Namespace) -> int:
-    profiles = discover_all(args.conf)
+    missing_req, _ = check_dependencies(quiet=False)
+    if missing_req:
+        return 1
+
+    scan_root = bool(args.scan_root)
+    if not scan_root and sys.stdin.isatty() and not args.yes and Path("/etc/wireguard").is_dir() and not os.access("/etc/wireguard", os.R_OK):
+        scan_root = prompt_yn("Scan root-only /etc/wireguard/*.conf using sudo?", False)
+
+    profiles = discover_all(args.conf, scan_root=scan_root)
     if not profiles:
         if sys.stdin.isatty() and not args.yes:
             path = input("No WireGuard profiles found. Enter path to a .conf file (or leave empty to cancel): ").strip()
             if path:
                 profiles = discover_all([path])
         if not profiles:
-            print("No WireGuard profiles available. Import one into NetworkManager or pass --conf <file.conf>.", file=sys.stderr)
+            print("No WireGuard profiles available. Import one into NetworkManager or pass --conf <file.conf> / --scan-root.", file=sys.stderr)
             return 1
 
     if args.profiles:
@@ -460,9 +794,13 @@ def cmd_install(args: argparse.Namespace) -> int:
     if sys.stdin.isatty() and not args.yes and not args.disable_bar_plugin:
         disable_bar_wg = prompt_yn("Disable io.github.selfcrypto.wireguard bar widget if installed?", False)
 
+    install_widget = args.bar_widget
+    if not install_widget and sys.stdin.isatty() and not args.yes:
+        install_widget = prompt_yn("Install VPN Spaces top-bar status widget?", False)
+
     terminal_slug: str | None = args.terminal_profile
     if not args.no_terminal_bind and terminal_slug is None and sys.stdin.isatty() and not args.yes:
-        if prompt_yn("Rebind Super+Enter to open your terminal inside a VPN namespace?", False):
+        if prompt_yn("Rebind Super+Enter to open your terminal inside a VPN namespace? (Not recommended for LAN games)", False):
             if len(selected) == 1:
                 terminal_slug = selected[0].slug
             else:
@@ -484,6 +822,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             "mkdir -p /etc/vpn-netns && chmod 0700 /etc/vpn-netns",
             f"install -o root -g root -m 0755 {shlex.quote(str(BIN_DIR / 'vpn-netns'))} /usr/local/bin/vpn-netns",
             f"install -o root -g root -m 0755 {shlex.quote(str(BIN_DIR / 'vpn-launch'))} /usr/local/bin/vpn-launch",
+            f"install -o root -g root -m 0755 {shlex.quote(str(BIN_DIR / 'vpn-open-url'))} /usr/local/bin/vpn-open-url",
         ]
         for p in selected:
             conf_tmp = tmp_path / f"{p.slug}.conf"
@@ -516,13 +855,15 @@ def cmd_install(args: argparse.Namespace) -> int:
             run(["nmcli", "connection", "down", p.nm_name], check=False)
 
     # Save UI profiles JSON
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    PROFILES_JSON.write_text(json.dumps(ui_profiles, indent=2) + "\n", encoding="utf-8")
+    save_ui_profiles(ui_profiles)
 
     # Clone & patch dock plugin
     dock_dir = ensure_cloned_dock()
     run([sys.executable, str(DOCK_PATCH_SCRIPT), str(dock_dir)])
     run(["omarchy", "plugin", "validate", str(dock_dir)])
+
+    if install_widget:
+        install_bar_widget(enable_on_bar=True)
 
     if disable_bar_wg:
         run(["omarchy", "plugin", "disable", "io.github.selfcrypto.wireguard"], check=False)
@@ -539,26 +880,86 @@ def cmd_install(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_update(args: argparse.Namespace) -> int:
+    """Safely update installed binaries without tearing down active VPN namespaces."""
+    missing_req, _ = check_dependencies(quiet=False)
+    if missing_req:
+        return 1
+
+    install_cmds = [
+        f"install -o root -g root -m 0755 {shlex.quote(str(BIN_DIR / 'vpn-netns'))} /usr/local/bin/vpn-netns",
+        f"install -o root -g root -m 0755 {shlex.quote(str(BIN_DIR / 'vpn-launch'))} /usr/local/bin/vpn-launch",
+        f"install -o root -g root -m 0755 {shlex.quote(str(BIN_DIR / 'vpn-open-url'))} /usr/local/bin/vpn-open-url",
+    ]
+
+    username = getpass.getuser()
+    slugs = configured_slugs()
+    if args.update_sudoers and slugs:
+        with tempfile.TemporaryDirectory(prefix="omarchy-vpn-update-") as tmp:
+            os.chmod(tmp, 0o700)
+            sudoers_tmp = Path(tmp) / "sudoers-vpn-netns"
+            sudoers_tmp.write_text(render_sudoers(username, slugs), encoding="utf-8")
+            run(["visudo", "-cf", str(sudoers_tmp)])
+            install_cmds.append(
+                f"install -o root -g root -m 0440 {shlex.quote(str(sudoers_tmp))} /etc/sudoers.d/vpn-netns"
+            )
+            install_cmds.append("visudo -cf /etc/sudoers.d/vpn-netns")
+            escalate(" && ".join(install_cmds), "Update omarchy-vpn-spaces binaries and sudoers")
+    else:
+        escalate(" && ".join(install_cmds), "Update omarchy-vpn-spaces binaries")
+
+    if (LOCAL_BIN / "ip-info").exists() or not args.skip_ip_info:
+        install_ip_info()
+
+    if args.patch_dock:
+        dock_dir = OMARCHY_PLUGINS_DIR / f"{username}.dock"
+        if dock_dir.is_dir():
+            run([sys.executable, str(DOCK_PATCH_SCRIPT), str(dock_dir)])
+            if shutil.which("omarchy"):
+                run(["omarchy", "plugin", "validate", str(dock_dir)], check=False)
+
+    if args.bar_widget:
+        install_bar_widget(enable_on_bar=False)
+
+    print("Updated binaries cleanly! Active VPN namespaces (e.g. vpn-tr) were NOT restarted or disconnected.")
+    return 0
+
+
 def cmd_uninstall(args: argparse.Namespace) -> int:
-    slugs: list[str] = []
-    if PROFILES_JSON.is_file():
-        try:
-            data = json.loads(PROFILES_JSON.read_text(encoding="utf-8"))
-            slugs = [str(x["profile"]) for x in data if isinstance(x, dict) and x.get("profile")]
-        except (OSError, ValueError):
-            pass
+    slugs = configured_slugs()
+    purge_data = bool(args.purge_data)
+    restore_nm = bool(args.restore_nm_autoconnect)
+
+    if sys.stdin.isatty():
+        if not purge_data and (PINS_JSON.exists() or VPN_PROFILES_DATA_DIR.exists()):
+            purge_data = prompt_yn("Also delete saved dock VPN pins and seeded VPN browser profiles?", False)
+        if not restore_nm and slugs and shutil.which("nmcli"):
+            restore_nm = prompt_yn("Re-enable NetworkManager autoconnect on matching WireGuard connections?", False)
 
     teardown = [f"/usr/local/bin/vpn-netns --profile {s} down >/dev/null 2>&1 || true" for s in slugs]
     teardown += [
-        "rm -f /usr/local/bin/vpn-netns /usr/local/bin/vpn-launch /etc/sudoers.d/vpn-netns",
+        "rm -f /usr/local/bin/vpn-netns /usr/local/bin/vpn-launch /usr/local/bin/vpn-open-url /etc/sudoers.d/vpn-netns",
         "rm -rf /etc/vpn-netns",
     ]
     escalate("; ".join(teardown), "Uninstall omarchy-vpn-spaces root helpers and namespaces")
+
+    if restore_nm:
+        for p in discover_nm_profiles():
+            if p.slug in slugs and p.nm_name:
+                run(["nmcli", "connection", "modify", p.nm_name, "connection.autoconnect", "yes"], check=False)
+                print(f"Restored autoconnect=yes on NetworkManager profile '{p.nm_name}'.")
 
     username = getpass.getuser()
     dock_dir = OMARCHY_PLUGINS_DIR / f"{username}.dock"
     if (dock_dir / ".vpn-spaces-backup").is_dir():
         run([sys.executable, str(DOCK_PATCH_SCRIPT), "--restore", str(dock_dir)])
+
+    for candidate_id in ("io.github.acid-hastam.vpn-spaces", f"{username}.vpn-spaces"):
+        widget_dir = OMARCHY_PLUGINS_DIR / candidate_id
+        if widget_dir.is_dir():
+            if shutil.which("omarchy"):
+                run(["omarchy", "plugin", "disable", candidate_id], check=False)
+            shutil.rmtree(widget_dir, ignore_errors=True)
 
     remove_terminal_binding()
     if not args.keep_ip_info:
@@ -566,27 +967,209 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     if CONFIG_DIR.is_dir():
         shutil.rmtree(CONFIG_DIR, ignore_errors=True)
 
+    if purge_data:
+        if PINS_JSON.exists():
+            PINS_JSON.unlink(missing_ok=True)
+        if VPN_PROFILES_DATA_DIR.is_dir():
+            shutil.rmtree(VPN_PROFILES_DATA_DIR, ignore_errors=True)
+        print("Removed saved dock VPN pins and seeded browser profiles.")
+    else:
+        kept = [str(p) for p in (PINS_JSON, VPN_PROFILES_DATA_DIR) if p.exists()]
+        if kept:
+            print("Kept user data (pass --purge-data to remove):", ", ".join(kept))
+
     if shutil.which("omarchy"):
         run(["omarchy", "restart", "shell"], check=False)
     print("Uninstalled omarchy-vpn-spaces.")
     return 0
 
 
-def configured_slugs() -> list[str]:
-    if PROFILES_JSON.is_file():
-        try:
-            data = json.loads(PROFILES_JSON.read_text(encoding="utf-8"))
-            return [str(x["profile"]) for x in data if isinstance(x, dict) and x.get("profile")]
-        except (OSError, ValueError):
-            pass
-    return []
+def host_routes_v4() -> list[tuple[ipaddress.IPv4Network, str]]:
+    out: list[tuple[ipaddress.IPv4Network, str]] = []
+    try:
+        res = run(["ip", "-4", "-j", "route", "show"], check=False, capture=True)
+        for r in json.loads(res.stdout or "[]"):
+            dst = r.get("dst", "")
+            dev = r.get("dev", "")
+            if not dst or dst == "default" or not dev or dev == "lo":
+                continue
+            try:
+                out.append((ipaddress.ip_network(dst, strict=False), dev))
+            except ValueError:
+                pass
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def cmd_doctor(_args: argparse.Namespace) -> int:
+    print(f"=== omarchy-vpn-spaces doctor (v{VERSION}) ===\n")
+    issues = 0
+    warnings = 0
+
+    def ok(msg: str) -> None:
+        print(f"  [OK]   {msg}")
+
+    def warn(msg: str) -> None:
+        nonlocal warnings
+        warnings += 1
+        print(f"  [WARN] {msg}")
+
+    def err(msg: str) -> None:
+        nonlocal issues
+        issues += 1
+        print(f"  [FAIL] {msg}")
+
+    # 1. Dependencies
+    print("1) Dependencies")
+    miss_req, miss_opt = check_dependencies(quiet=True)
+    if miss_req:
+        err("Missing required tools: " + ", ".join(f"{c} ({p})" for c, p in miss_req))
+    else:
+        ok("All required tools installed (ip, wg, nsenter, setpriv, python3, sudo)")
+    if miss_opt:
+        warn("Optional tools missing: " + ", ".join(f"{c} ({p})" for c, p in miss_opt))
+    else:
+        ok("All optional tools installed (nmcli, curl, wl-paste, zbarimg, jq, omarchy)")
+
+    # 2. Installed binaries vs repo
+    print("\n2) Installed Binaries vs Repo")
+    for name, dst in [
+        ("vpn-netns", Path("/usr/local/bin/vpn-netns")),
+        ("vpn-launch", Path("/usr/local/bin/vpn-launch")),
+        ("vpn-open-url", Path("/usr/local/bin/vpn-open-url")),
+        ("ip-info", LOCAL_BIN / "ip-info"),
+    ]:
+        src = BIN_DIR / name
+        if not dst.exists():
+            warn(f"{dst} is not installed (run: omarchy-vpn-spaces update)")
+            continue
+        sh_src = sha256_file(src)
+        sh_dst = sha256_file(dst)
+        if sh_src and sh_dst and sh_src == sh_dst:
+            ok(f"{dst} matches repo")
+        else:
+            warn(f"{dst} differs from repo version (run: omarchy-vpn-spaces update)")
+
+    # 3. Sudoers & config
+    print("\n3) Config & Profiles")
+    profiles = load_ui_profiles()
+    if profiles:
+        ok(f"{PROFILES_JSON} has {len(profiles)} profile(s): " + ", ".join(str(p["profile"]) for p in profiles))
+    else:
+        warn(f"{PROFILES_JSON} not found or empty")
+
+    sudoers = Path("/etc/sudoers.d/vpn-netns")
+    if sudoers.exists():
+        ok(f"{sudoers} exists")
+    else:
+        warn(f"{sudoers} not visible (normal if 0440 root:root) or missing")
+
+    # 4. Active namespaces (strictly read-only!)
+    print("\n4) Active Namespaces & Health")
+    netns_dir = Path("/var/run/netns")
+    detected_slugs = sorted({*(str(p["profile"]) for p in profiles)})
+    if netns_dir.is_dir():
+        for entry in sorted(netns_dir.iterdir()):
+            if entry.name.startswith("vpn-"):
+                s = entry.name[4:]
+                if s not in detected_slugs:
+                    detected_slugs.append(s)
+
+    if not detected_slugs:
+        warn("No configured or active vpn-* namespaces found.")
+    for slug in detected_slugs:
+        ns_up = (netns_dir / f"vpn-{slug}").exists()
+        if not ns_up:
+            print(f"  [INFO] vpn-{slug}: DOWN")
+            continue
+        # Try JSON status first (v2); fall back to legacy text status safely
+        res = run(["sudo", "-n", "/usr/local/bin/vpn-netns", "--profile", slug, "status", "--json"], check=False, capture=True)
+        if res.returncode == 0 and res.stdout.strip().startswith("{"):
+            try:
+                st = json.loads(res.stdout)
+                hs = st.get("handshake_age_s", -1)
+                if hs < 0:
+                    warn(f"vpn-{slug}: UP, no handshake yet")
+                elif hs > 240:
+                    warn(f"vpn-{slug}: UP, handshake stale ({hs}s ago)")
+                else:
+                    ok(f"vpn-{slug}: UP, handshake {hs}s ago, endpoint {st.get('endpoint', '?')}")
+                if st.get("nss_resolve_leak"):
+                    err(f"vpn-{slug}: nsswitch.conf override missing or still contains 'resolve' (DNS leak risk!)")
+                else:
+                    ok(f"vpn-{slug}: DNS nsswitch bypass active")
+                if st.get("ipv6_disabled"):
+                    ok(f"vpn-{slug}: IPv6 disabled (kill-switch active)")
+                else:
+                    warn(f"vpn-{slug}: IPv6 enabled (ensure tunnel routes IPv6 properly)")
+            except ValueError:
+                warn(f"vpn-{slug}: UP (could not parse status --json)")
+        else:
+            # Older vpn-netns binary
+            nss = Path(f"/etc/netns/vpn-{slug}/nsswitch.conf")
+            if nss.is_file():
+                try:
+                    txt = nss.read_text(encoding="utf-8", errors="ignore")
+                    if re.search(r"^hosts:.*\bresolve\b", txt, flags=re.M):
+                        err(f"vpn-{slug}: {nss} still contains 'resolve' (DNS leak risk!)")
+                    else:
+                        ok(f"vpn-{slug}: UP, {nss} bypasses systemd-resolved")
+                except OSError:
+                    warn(f"vpn-{slug}: UP (unable to read {nss})")
+            else:
+                warn(f"vpn-{slug}: UP, legacy vpn-netns installed (upgrade with 'omarchy-vpn-spaces update')")
+
+    # 5. Host subnet collision check
+    print("\n5) Host Subnet Collisions")
+    hroutes = host_routes_v4()
+    if not hroutes:
+        print("  [INFO] No non-loopback host IPv4 routes visible in current namespace.")
+    else:
+        seen_devs = ", ".join(f"{net} ({dev})" for net, dev in hroutes)
+        print(f"  [INFO] Active routes here: {seen_devs}")
+        # Warn if RFC1918/overlay /16 overlaps another interface route
+        for i in range(len(hroutes)):
+            for j in range(i + 1, len(hroutes)):
+                n1, d1 = hroutes[i]
+                n2, d2 = hroutes[j]
+                if d1 != d2 and n1.overlaps(n2):
+                    warn(f"Route overlap: {n1} ({d1}) overlaps {n2} ({d2})")
+
+    # 6. Dock patch & bar widget
+    print("\n6) Omarchy Dock Patch & Bar Widget")
+    username = getpass.getuser()
+    dock_dir = OMARCHY_PLUGINS_DIR / f"{username}.dock"
+    omarchy_dock = Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")) / "shell" / "plugins" / "dock"
+    if omarchy_dock.is_dir():
+        chk = run([sys.executable, str(DOCK_PATCH_SCRIPT), "--check", str(omarchy_dock)], check=False, capture=True)
+        if chk.returncode == 0:
+            ok("patch_dock.py is compatible with installed Omarchy dock sources")
+        else:
+            err("patch_dock.py compatibility check failed: " + (chk.stderr or chk.stdout).strip())
+    if dock_dir.is_dir():
+        ok(f"Cloned dock plugin present: {dock_dir}")
+    else:
+        print(f"  [INFO] Cloned dock plugin not visible at {dock_dir}")
+
+    widget_dir = next(
+        (OMARCHY_PLUGINS_DIR / cid for cid in ("io.github.acid-hastam.vpn-spaces", f"{username}.vpn-spaces") if (OMARCHY_PLUGINS_DIR / cid).is_dir()),
+        OMARCHY_PLUGINS_DIR / "io.github.acid-hastam.vpn-spaces",
+    )
+    if widget_dir.is_dir():
+        ok(f"Bar widget plugin present: {widget_dir}")
+    else:
+        print(f"  [INFO] Bar widget not installed (optional: run 'omarchy-vpn-spaces update --bar-widget')")
+
+    print(f"\nSummary: {issues} failure(s), {warnings} warning(s).")
+    return 1 if issues else 0
 
 
 def cmd_profiles(_args: argparse.Namespace) -> int:
-    if not PROFILES_JSON.is_file():
+    data = load_ui_profiles()
+    if not data:
         print("No profiles configured yet. Run 'omarchy-vpn-spaces install'.")
         return 1
-    data = json.loads(PROFILES_JSON.read_text(encoding="utf-8"))
     for p in data:
         ns_up = Path(f"/var/run/netns/vpn-{p['profile']}").exists()
         state = "UP" if ns_up else "DOWN"
@@ -599,14 +1182,37 @@ def cmd_status(args: argparse.Namespace) -> int:
     if not slugs:
         print("No configured profiles found.")
         return 1
+    extra: list[str] = []
+    if args.json:
+        extra.append("--json")
+    if args.check:
+        extra.append("--check")
+    if args.json and len(slugs) > 1:
+        items = []
+        for slug in slugs:
+            r = run(["sudo", "-n", "/usr/local/bin/vpn-netns", "--profile", slug, "status", "--json"], check=False, capture=True)
+            if r.stdout.strip().startswith("{"):
+                try:
+                    items.append(json.loads(r.stdout))
+                    continue
+                except ValueError:
+                    pass
+            items.append({"profile": slug, "netns": f"vpn-{slug}", "up": Path(f"/var/run/netns/vpn-{slug}").exists()})
+        print(json.dumps(items, indent=2))
+        return 0
     for slug in slugs:
-        run(["sudo", "-n", "/usr/local/bin/vpn-netns", "--profile", slug, "status"], check=False)
-        print()
+        run(["sudo", "-n", "/usr/local/bin/vpn-netns", "--profile", slug, "status", *extra], check=False)
+        if not args.json:
+            print()
     return 0
 
 
 def cmd_up(args: argparse.Namespace) -> int:
     return run(["sudo", "-n", "/usr/local/bin/vpn-netns", "--profile", args.profile, "up"], check=False).returncode
+
+
+def cmd_restart(args: argparse.Namespace) -> int:
+    return run(["sudo", "-n", "/usr/local/bin/vpn-netns", "--profile", args.profile, "restart"], check=False).returncode
 
 
 def cmd_down(args: argparse.Namespace) -> int:
@@ -634,14 +1240,28 @@ def build_parser() -> argparse.ArgumentParser:
         prog="omarchy-vpn-spaces",
         description="Per-app WireGuard VPN network namespaces + Omarchy Super+Space launcher integration",
     )
+    parser.add_argument("--version", action="version", version=f"omarchy-vpn-spaces {VERSION}")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     p_disc = sub.add_parser("discover", help="Discover available WireGuard profiles")
     p_disc.add_argument("--conf", action="append", default=[], help="Extra WireGuard .conf file to inspect")
+    p_disc.add_argument("--scan-root", action="store_true", help="Use sudo to read root-only /etc/wireguard/*.conf")
     p_disc.set_defaults(func=cmd_discover)
+
+    p_imp = sub.add_parser("import", help="Import a WireGuard profile from file, clipboard, or QR image")
+    p_imp.add_argument("file", nargs="?", help="WireGuard .conf file")
+    p_imp.add_argument("--clipboard", action="store_true", help="Read WireGuard config from Wayland clipboard (wl-paste)")
+    p_imp.add_argument("--qr", help="Read WireGuard config from a QR code image (zbarimg)")
+    p_imp.add_argument("--name", help="Override profile name/slug")
+    p_imp.add_argument("--label", help="Override launcher button label (e.g. 'VPN NL')")
+    p_imp.add_argument("--mtu", help="Override WireGuard MTU")
+    p_imp.add_argument("--keepalive", default="10", help="WireGuard PersistentKeepalive seconds")
+    p_imp.add_argument("--install", action="store_true", help="Save imported profile into /etc/vpn-netns and profiles.json")
+    p_imp.set_defaults(func=cmd_import)
 
     p_inst = sub.add_parser("install", help="Interactive or scripted installation on this machine")
     p_inst.add_argument("--conf", action="append", default=[], help="Extra WireGuard .conf file to import")
+    p_inst.add_argument("--scan-root", action="store_true", help="Use sudo to read root-only /etc/wireguard/*.conf")
     p_inst.add_argument("--profiles", help="Comma-separated profile names or slugs to install")
     p_inst.add_argument("--labels", help="Comma-separated slug=Label overrides (e.g. germany=VPN DE)")
     p_inst.add_argument("--mtu", help="Override WireGuard MTU (default: 1280 or profile MTU)")
@@ -651,23 +1271,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--no-ip-info", action="store_true", help="Skip installing 'ip info' helper")
     p_inst.add_argument("--keep-nm-autoconnect", action="store_true", help="Do not disable NetworkManager autoconnect")
     p_inst.add_argument("--disable-bar-plugin", action="store_true", help="Disable io.github.selfcrypto.wireguard")
+    p_inst.add_argument("--bar-widget", action="store_true", help="Install VPN Spaces top-bar status widget")
     p_inst.add_argument("-y", "--yes", action="store_true", help="Accept defaults without interactive prompts")
     p_inst.set_defaults(func=cmd_install)
 
+    p_upd = sub.add_parser("update", help="Safely update binaries without restarting active VPN namespaces")
+    p_upd.add_argument("--update-sudoers", action="store_true", help="Refresh /etc/sudoers.d/vpn-netns rules")
+    p_upd.add_argument("--patch-dock", action="store_true", help="Re-apply dock patch to cloned <user>.dock plugin")
+    p_upd.add_argument("--bar-widget", action="store_true", help="Install/update VPN Spaces top-bar widget")
+    p_upd.add_argument("--skip-ip-info", action="store_true", help="Skip updating ~/.local/bin/ip-info")
+    p_upd.set_defaults(func=cmd_update)
+
     p_un = sub.add_parser("uninstall", help="Remove omarchy-vpn-spaces and restore dock plugin")
     p_un.add_argument("--keep-ip-info", action="store_true", help="Keep ~/.local/bin/ip-info and bash wrapper")
+    p_un.add_argument("--purge-data", action="store_true", help="Also delete dock VPN pins and seeded browser profiles")
+    p_un.add_argument("--restore-nm-autoconnect", action="store_true", help="Re-enable NetworkManager autoconnect on matching tunnels")
     p_un.set_defaults(func=cmd_uninstall)
+
+    p_doc = sub.add_parser("doctor", help="Run read-only diagnostics (deps, sync, DNS leak, collisions, dock patch)")
+    p_doc.set_defaults(func=cmd_doctor)
 
     p_prof = sub.add_parser("profiles", help="List configured VPN namespace profiles")
     p_prof.set_defaults(func=cmd_profiles)
 
     p_st = sub.add_parser("status", help="Show status of active VPN namespaces")
     p_st.add_argument("profile", nargs="?", help="Optional profile slug")
+    p_st.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_st.add_argument("--check", action="store_true", help="Run active connectivity/exit-IP check")
     p_st.set_defaults(func=cmd_status)
 
     p_up = sub.add_parser("up", help="Bring up a VPN namespace")
     p_up.add_argument("profile", help="Profile slug")
     p_up.set_defaults(func=cmd_up)
+
+    p_rs = sub.add_parser("restart", help="Restart a VPN namespace")
+    p_rs.add_argument("profile", help="Profile slug")
+    p_rs.set_defaults(func=cmd_restart)
 
     p_dn = sub.add_parser("down", help="Tear down a VPN namespace (or 'all')")
     p_dn.add_argument("profile", nargs="?", default="all", help="Profile slug or 'all'")

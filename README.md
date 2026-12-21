@@ -1,69 +1,90 @@
 # omarchy-vpn-spaces
 
-Per-app WireGuard VPN network namespaces for **Omarchy** (Arch Linux + Hyprland + Quickshell) with native **`Super + Space`** launcher & dock integration.
+![omarchy-vpn-spaces on Omarchy](preview.png)
 
-Instead of routing your entire machine through a single global VPN tunnel, `omarchy-vpn-spaces` keeps your host on direct internet (**No VPN**) and creates isolated WireGuard network namespaces (`vpn-<slug>`) on demand for any app you choose — even running multiple countries simultaneously (e.g., `No VPN`, `VPN DE`, `VPN TR`).
+Run any app through its own **WireGuard VPN** while keeping your desktop on **No VPN** — directly from **`Super + Space`** on **Omarchy**.
 
-## Features
+![Launcher route toggle](assets/launcher-toggle.png)
 
-- **Isolated WireGuard namespaces (`vpn-<slug>`):** Each selected WireGuard profile gets its own network namespace (`vpn-de`, `vpn-tr`, ...) whose outer UDP socket stays bound to `PID 1`'s host network while its inner interface, routes, and DNS stay strictly inside that namespace.
-- **Zero DNS leaks on Arch/systemd-resolved:** Automatically overrides `/etc/netns/<ns>/nsswitch.conf` and `/etc/netns/<ns>/resolv.conf` inside each VPN namespace so apps use the VPN tunnel's DNS instead of the host's `systemd-resolved` socket.
-- **`Super + Space` launcher toggle:** Clones and patches `omarchy.dock` (`<user>.dock`) to add a dynamic `No VPN | VPN ...` selector (`ButtonGroup`), `Tab` / `Alt+V` cycling, and per-route right-click launch actions.
-- **Per-app Dock pin memory:** Pinning an app (`Keep in dock` or dragging onto the dock) remembers whether it was pinned under `No VPN` or a specific VPN profile, and persists across reboots. Right-clicking any dock icon lets you switch its VPN profile too.
-- **Concurrent browser support:** Automatically seeds separate Firefox / Chromium-family profiles from your real default profile (bookmarks, logins, extensions) so you can run `No VPN` and `VPN` browsers simultaneously without profile lock crashes.
-- **Full desktop theme & IME preservation:** Passes the UWSM user session environment (`QT_QPA_PLATFORMTHEME`, `GTK_*`, `fcitx`, `WAYLAND_DISPLAY`, `PATH`) cleanly into namespaces so Qt/GTK/Electron apps keep your exact Omarchy theme.
-- **Interactive CLI installer:** Auto-discovers WireGuard profiles from NetworkManager (`nmcli`) or `/etc/wireguard/*.conf` (or custom `.conf` files), lets you pick profiles & button labels, sets up scoped passwordless `sudoers`, and optionally installs `ip info` (`ip-api.com` lookup) and a `Super+Return` VPN terminal binding.
+No more toggling a global VPN on and off for games, LAN tools, or local servers. Run **No VPN**, **VPN DE**, **VPN TR** (or as many countries as you have) side by side at the same time.
 
-## Requirements
+---
 
-- Omarchy / Arch Linux with Hyprland & `omarchy-shell`
-- `iproute2`, `wireguard-tools`, `util-linux` (`nsenter`, `setpriv`), `python3`, `sudo`
-- `NetworkManager` (`nmcli`) or WireGuard `.conf` files
+## How It Works
+
+![Architecture diagram](assets/architecture.svg)
+
+- Your host (`No VPN`) stays on your normal internet — ideal for games and LAN overlays (like PacketRaft).
+- Each WireGuard profile runs in its own isolated Linux network namespace (`vpn-<slug>`) with its own routes, DNS, and **IPv6 kill-switch**.
+- Your `Super + Space` launcher gets a clean **`No VPN | VPN ...`** toggle (`Tab` / `Alt+V` to cycle), and **Keep in dock** remembers each app's VPN.
+- Optional **Top Bar widget** (`io.github.acid-hastam.vpn-spaces`) shows active namespaces, handshake age, and **Start / Restart / Stop / IP Info** actions.
+
+---
 
 ## Quick Start
 
 ```bash
 git clone https://github.com/Acid-hastam/omarchy-vpn-spaces.git
 cd omarchy-vpn-spaces
-./bin/omarchy-vpn-spaces install
+./install.sh
 ```
 
-The interactive installer will:
-1. Scan NetworkManager and `/etc/wireguard/` for WireGuard profiles (never printing private keys).
-2. Let you choose which profiles to enable and customize their launcher button labels (e.g., `VPN DE`, `VPN TR`).
-3. Ask whether to disable `autoconnect` on those NetworkManager connections (so the host stays `No VPN` by default), optionally disable the top-bar WireGuard widget, optionally bind `Super+Enter` to open your terminal inside a VPN namespace, and optionally install the `ip info` bash helper.
-4. Install `/usr/local/bin/vpn-netns`, `/usr/local/bin/vpn-launch`, `/etc/vpn-netns/<slug>.conf` (`0600 root:root`), and `/etc/sudoers.d/vpn-netns` (`0440`, validated with `visudo -cf`).
-5. Clone `omarchy.dock` (if not already cloned), apply the dynamic launcher/dock patch, validate the plugin, and restart `omarchy-shell`.
+The installer checks dependencies, finds your WireGuard profiles (NetworkManager, `/etc/wireguard/*.conf` with `--scan-root`, or custom `.conf`), lets you choose labels like `VPN DE` / `VPN TR`, patches a clone of `omarchy.dock`, and optionally installs the top-bar widget and `ip info` helper.
 
-## CLI Usage
+> **Requirements:** Omarchy (Arch Linux + Hyprland + `omarchy-shell`), `iproute2`, `wireguard-tools`, `util-linux`, `python3`, `sudo`.  
+> **Optional:** `networkmanager`, `curl`, `wl-clipboard` (clipboard import), `zbar` (QR import).
+
+---
+
+## Common Commands
+
+| Task | Command |
+| --- | --- |
+| Discover WireGuard profiles | `./bin/omarchy-vpn-spaces discover --scan-root` |
+| Import from clipboard | `./bin/omarchy-vpn-spaces import --clipboard --name nl --install` |
+| Import from QR image | `./bin/omarchy-vpn-spaces import --qr ~/wg.png --name fi --install` |
+| Update binaries safely (keeps active VPNs up) | `./install.sh --update --update-sudoers` |
+| Install / update top-bar widget | `./install.sh --update --bar-widget` |
+| Run read-only health check | `./bin/omarchy-vpn-spaces doctor` |
+| Show active status + exit IP | `./bin/omarchy-vpn-spaces status --check` |
+| Run a command inside a VPN | `./bin/omarchy-vpn-spaces exec germany -- curl -s https://icanhazip.com` |
+| Start / restart / stop a namespace | `./bin/omarchy-vpn-spaces up\|restart\|down germany` |
+| Full uninstall | `./bin/omarchy-vpn-spaces uninstall --purge-data --restore-nm-autoconnect` |
+
+---
+
+## Key Features
+
+- **Zero DNS leaks:** Writes per-namespace `resolv.conf` and strips `resolve` from `nsswitch.conf` so apps never leak queries through host `systemd-resolved`.
+- **Safe config parsing & IPv6 kill-switch:** Parses WireGuard configs without shell `source`, supports multi-`[Peer]` and IPv4+IPv6 configs, and disables IPv6 inside namespaces with no IPv6 tunnel address.
+- **Non-disruptive health checks:** Idle tunnels stay open; changed DNS endpoints are refreshed in-place with `wg set`, and overlapping host subnets (e.g. `10.88.0.0/16`) print a clear warning.
+- **Concurrent browsers & link routing:** Automatically seeds separate Firefox / Chromium profiles (`--fast-seed` skips cache bloat). Clicking VPN Firefox again opens a new window inside that same VPN (`MOZ_APP_REMOTINGNAME`), and `vpn-open-url` keeps clicked `http(s)` links inside the same namespace.
+- **Safe, atomic dock patching:** `patch_dock.py` checks Omarchy compatibility (`--check`) and prepares all edits in memory before writing.
+
+---
+
+## Security
+
+- No keys or endpoints are stored in this repository. Configs are written to `/etc/vpn-netns/<slug>.conf` (`0600 root:root`).
+- Passwordless `sudoers` only covers `/usr/local/bin/vpn-netns`, and `exec-user` drops back to your non-root user with `setpriv` before starting any app.
+- Original cloned dock files are backed up in `.vpn-spaces-backup/` so `uninstall` restores them cleanly.
+
+---
+
+## Omarchy Community Plugin
+
+The optional Top Bar status widget lives in [`bar-widget/`](bar-widget/) with plugin ID `io.github.acid-hastam.vpn-spaces` and passes `omarchy plugin validate`.
+
+![VPN Spaces Bar Widget](assets/widget-preview.png)
 
 ```bash
-# Discover available WireGuard profiles without changing anything
-./bin/omarchy-vpn-spaces discover
-
-# Scripted (non-interactive) install
-./bin/omarchy-vpn-spaces install --profiles germany,turkey --labels germany="VPN DE",turkey="VPN TR" --yes
-
-# List configured profiles & namespace states
-./bin/omarchy-vpn-spaces profiles
-
-# Show WireGuard handshakes, routes, and DNS for active namespaces
-./bin/omarchy-vpn-spaces status
-
-# Manually start, stop, or execute a command inside a namespace
-./bin/omarchy-vpn-spaces up germany
-./bin/omarchy-vpn-spaces exec germany -- curl -s https://icanhazip.com
-./bin/omarchy-vpn-spaces down all
-
-# Full clean uninstall (restores original cloned dock files)
-./bin/omarchy-vpn-spaces uninstall
+./install.sh --update --bar-widget
+omarchy bar put io.github.acid-hastam.vpn-spaces --section right
 ```
 
-## Security & Privacy Notes
+> **Note:** To list the bar widget in the official [Omarchy Plugin Marketplace](https://github.com/omacom/omarchy-plugin-marketplace), package `bar-widget/` (+ `preview.png`, `README.md`, `LICENSE`) in a standalone plugin repository with `manifest.json` at the repo root and submit a `[Plugin]: VPN Spaces` issue.
 
-- **No secrets in this repo:** WireGuard private keys and endpoints are never stored in this repository. During `install`, configs are written directly to `/etc/vpn-netns/<slug>.conf` with `0600` (`root:root`) permissions.
-- **Scoped sudoers:** `/etc/sudoers.d/vpn-netns` only permits passwordless `sudo` for `/usr/local/bin/vpn-netns` subcommands on the explicitly installed profile slugs, and `vpn-netns exec-user` always drops privileges back to the calling non-root user via `setpriv` before executing any app.
-- **Safe backups:** Patching `<user>.dock` saves original files in `.vpn-spaces-backup/` inside the cloned plugin directory so `uninstall` can restore them cleanly.
+---
 
 ## License
 

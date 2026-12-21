@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""vpn-launch — Launch a desktop app (.desktop ID) or CLI command inside a VPN namespace."""
+"""vpn-launch — Launch a desktop app (.desktop ID), URL, or CLI command inside a VPN namespace."""
 
 import configparser
 import json
@@ -11,9 +11,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+VERSION = "2.0.0"
 NETNS_BIN = "/usr/local/bin/vpn-netns"
+OPEN_URL_BIN = "/usr/local/bin/vpn-open-url"
 PROFILE_ROOT = Path.home() / ".local" / "share" / "vpn-profiles"
-PROFILES_JSON = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "omarchy" / "vpn-spaces" / "profiles.json"
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "omarchy" / "vpn-spaces"
+PROFILES_JSON = CONFIG_DIR / "profiles.json"
+SETTINGS_JSON = CONFIG_DIR / "settings.json"
 
 CHROMIUM_BINS = {
     "google-chrome": "google-chrome",
@@ -32,11 +36,71 @@ CHROMIUM_BINS = {
 
 FIREFOX_BINS = {
     "firefox": [".config/mozilla/firefox", ".mozilla/firefox"],
+    "firefox-bin": [".config/mozilla/firefox", ".mozilla/firefox"],
     "firefox-developer-edition": [".config/mozilla/firefox", ".mozilla/firefox"],
     "firefox-nightly": [".config/mozilla/firefox", ".mozilla/firefox"],
     "zen-browser": [".zen"],
     "librewolf": [".librewolf"],
 }
+
+FIREFOX_EXE_ALIASES = {
+    "firefox": {"firefox", "firefox-bin"},
+    "firefox-bin": {"firefox", "firefox-bin"},
+    "firefox-developer-edition": {"firefox", "firefox-bin", "firefox-developer-edition"},
+    "firefox-nightly": {"firefox", "firefox-bin", "firefox-nightly"},
+    "zen-browser": {"zen", "zen-bin", "zen-browser"},
+    "librewolf": {"librewolf", "librewolf-bin"},
+}
+
+FIREFOX_SEED_SKIP = {
+    "lock",
+    ".parentlock",
+    "parent.lock",
+    "cache2",
+    "startupCache",
+    "crashes",
+    "minidumps",
+    "shader-cache",
+    "datareporting",
+    "saved-telemetry-pings",
+    "thumbnails",
+    "safebrowsing",
+    "OfflineCache",
+    "temporary",
+    "to-be-removed",
+    "places.sqlite-wal",
+    "places.sqlite-shm",
+    "favicons.sqlite-wal",
+    "favicons.sqlite-shm",
+}
+
+CHROMIUM_SEED_SKIP = {
+    "SingletonLock",
+    "SingletonCookie",
+    "SingletonSocket",
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "ShaderCache",
+    "GrShaderCache",
+    "Crashpad",
+    "CacheStorage",
+    "ScriptCache",
+    "OptGuideOnDeviceModel",
+}
+
+
+def load_settings() -> dict:
+    if SETTINGS_JSON.is_file():
+        try:
+            data = json.loads(SETTINGS_JSON.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+    return {}
 
 
 def resolve_profile_slug(requested: str | None) -> str:
@@ -47,6 +111,10 @@ def resolve_profile_slug(requested: str | None) -> str:
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,11}", val):
             raise ValueError(f"Invalid profile slug: {requested}")
         return val
+
+    env_active = os.environ.get("VPN_ACTIVE_PROFILE", "").strip().lower()
+    if env_active and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,11}", env_active):
+        return env_active
 
     if PROFILES_JSON.is_file():
         try:
@@ -100,10 +168,7 @@ def strip_wrappers(tokens: list[str]) -> list[str]:
     while changed and tokens:
         changed = False
         base = Path(tokens[0]).name
-        if base == "vpn-bypass":
-            tokens = tokens[1:]
-            changed = True
-        elif base == "uwsm-app":
+        if base == "uwsm-app":
             i = 1
             while i < len(tokens):
                 if tokens[i] == "--":
@@ -261,7 +326,7 @@ def sanitize_firefox_profile(dst: Path) -> None:
         user_js.write_text((existing.rstrip("\n") + "\n" + marker + "\n").lstrip("\n"), encoding="utf-8")
 
 
-def seed_firefox_profile(bin_name: str, dst: Path) -> None:
+def seed_firefox_profile(bin_name: str, dst: Path, fast_seed: bool = False) -> None:
     if (dst / "prefs.js").is_file():
         sanitize_firefox_profile(dst)
         return
@@ -272,16 +337,19 @@ def seed_firefox_profile(bin_name: str, dst: Path) -> None:
         sanitize_firefox_profile(dst)
         return
 
-    skip_names = {"lock", ".parentlock", "parent.lock", "cache2", "startupCache", "crashes", "minidumps"}
+    skip_names = set(FIREFOX_SEED_SKIP)
 
-    def ignore_fn(_dir: str, entries: list[str]) -> set[str]:
-        return {e for e in entries if e in skip_names}
+    def ignore_fn(cur_dir: str, entries: list[str]) -> set[str]:
+        ignored = {e for e in entries if e in skip_names}
+        if fast_seed and Path(cur_dir).name == "storage" and "default" in entries:
+            ignored.add("default")
+        return ignored
 
     shutil.copytree(src, dst, ignore=ignore_fn, dirs_exist_ok=True, symlinks=True)
     sanitize_firefox_profile(dst)
 
 
-def seed_chromium_profile(bin_name: str, dst: Path) -> None:
+def seed_chromium_profile(bin_name: str, dst: Path, fast_seed: bool = False) -> None:
     if (dst / "Default").is_dir():
         return
     cfg_rel = CHROMIUM_BINS.get(bin_name)
@@ -290,17 +358,9 @@ def seed_chromium_profile(bin_name: str, dst: Path) -> None:
     if src is None or not (src / "Default").is_dir():
         return
 
-    skip_names = {
-        "SingletonLock",
-        "SingletonCookie",
-        "SingletonSocket",
-        "Cache",
-        "Code Cache",
-        "GPUCache",
-        "DawnGraphiteCache",
-        "DawnWebGPUCache",
-        "Crashpad",
-    }
+    skip_names = set(CHROMIUM_SEED_SKIP)
+    if fast_seed:
+        skip_names.update({"IndexedDB", "File System", "Service Worker"})
 
     def ignore_fn(_dir: str, entries: list[str]) -> set[str]:
         return {e for e in entries if e in skip_names}
@@ -320,9 +380,12 @@ def find_cmd_head_index(cmd: list[str]) -> int:
     return idx
 
 
-def browser_running_in_netns(bin_name: str, netns_file: Path) -> bool:
+def find_firefox_in_netns(bin_name: str, netns_file: Path, profile_dir: Path | None = None) -> tuple[bool, bool]:
+    """Return (is_running, launched_with_no_remote)."""
     if not netns_file.exists():
-        return False
+        return False, False
+    aliases = FIREFOX_EXE_ALIASES.get(bin_name, {bin_name})
+    profile_str = str(profile_dir) if profile_dir else ""
     try:
         target_inode = netns_file.stat().st_ino
         uid = os.getuid()
@@ -332,21 +395,45 @@ def browser_running_in_netns(bin_name: str, netns_file: Path) -> bool:
             try:
                 if entry.stat().st_uid != uid:
                     continue
-                cmdline = (entry / "cmdline").read_bytes().split(b"\0")
-                if not cmdline or not cmdline[0]:
+                if (entry / "ns" / "net").stat().st_ino != target_inode:
                     continue
-                if Path(cmdline[0].decode("utf-8", errors="ignore")).name != bin_name:
+                raw_cmd = (entry / "cmdline").read_bytes().split(b"\0")
+                args = [a.decode("utf-8", errors="ignore") for a in raw_cmd if a]
+                if not args:
                     continue
-                if (entry / "ns" / "net").stat().st_ino == target_inode:
-                    return True
+                argv0_name = Path(args[0]).name
+                try:
+                    exe_name = os.path.basename(os.readlink(entry / "exe"))
+                except OSError:
+                    exe_name = ""
+                if argv0_name not in aliases and exe_name not in aliases:
+                    continue
+                # Ignore content/socket child processes
+                if "-contentproc" in args:
+                    continue
+                if profile_str and profile_str not in " ".join(args):
+                    continue
+                has_no_remote = "--no-remote" in args or "-no-remote" in args
+                return True, has_no_remote
             except OSError:
                 continue
     except OSError:
         pass
-    return False
+    return False, False
 
 
-def prepare_browser_for_vpn(cmd: list[str], env: dict[str, str], profile: str) -> list[str]:
+def browser_running_in_netns(bin_name: str, netns_file: Path, profile_dir: Path | None = None) -> bool:
+    running, _ = find_firefox_in_netns(bin_name, netns_file, profile_dir)
+    return running
+
+
+def prepare_browser_for_vpn(
+    cmd: list[str],
+    env: dict[str, str],
+    profile: str,
+    fast_seed: bool = False,
+    new_window: bool = False,
+) -> list[str]:
     idx = find_cmd_head_index(cmd)
     if idx >= len(cmd):
         return cmd
@@ -354,16 +441,24 @@ def prepare_browser_for_vpn(cmd: list[str], env: dict[str, str], profile: str) -
     bin_name = Path(cmd[idx]).name
     if bin_name in CHROMIUM_BINS and not any(a.startswith("--user-data-dir") for a in cmd):
         profile_dir = PROFILE_ROOT / f"{profile}-{bin_name}"
-        seed_chromium_profile(bin_name, profile_dir)
-        return cmd[: idx + 1] + [f"--user-data-dir={profile_dir}"] + cmd[idx + 1 :]
+        seed_chromium_profile(bin_name, profile_dir, fast_seed=fast_seed)
+        extra = [f"--user-data-dir={profile_dir}"]
+        if new_window and "--new-window" not in cmd:
+            extra.append("--new-window")
+        return cmd[: idx + 1] + extra + cmd[idx + 1 :]
 
     if bin_name in FIREFOX_BINS and "--profile" not in cmd and "-P" not in cmd:
         profile_dir = PROFILE_ROOT / f"{profile}-{bin_name}"
-        seed_firefox_profile(bin_name, profile_dir)
-        env["MOZ_DBUS_REMOTE"] = "0"
-        if "--no-remote" not in cmd:
-            return cmd[: idx + 1] + ["--no-remote", "--profile", str(profile_dir)] + cmd[idx + 1 :]
-        return cmd[: idx + 1] + ["--profile", str(profile_dir)] + cmd[idx + 1 :]
+        seed_firefox_profile(bin_name, profile_dir, fast_seed=fast_seed)
+        # Use an isolated app remoting name per VPN profile so:
+        # 1) VPN Firefox never attaches to the host (No VPN) Firefox instance.
+        # 2) Clicking VPN Firefox again can cleanly open --new-window in the same VPN instance.
+        env["MOZ_APP_REMOTINGNAME"] = f"{bin_name}-vpn-{profile}"
+        env["MOZ_DBUS_REMOTE"] = "1"
+        extra = ["--profile", str(profile_dir)]
+        if new_window and "--new-window" not in cmd:
+            extra.append("--new-window")
+        return cmd[: idx + 1] + extra + cmd[idx + 1 :]
 
     return cmd
 
@@ -382,28 +477,50 @@ def session_environment() -> dict[str, str]:
     return env
 
 
-def launch_in_netns(cmd: list[str], profile_slug: str, workdir: str | None = None) -> None:
+def launch_in_netns(
+    cmd: list[str],
+    profile_slug: str,
+    workdir: str | None = None,
+    fast_seed: bool = False,
+    route_links: bool = True,
+) -> None:
     netns_file = Path(f"/var/run/netns/vpn-{profile_slug}")
     env = session_environment()
+    settings = load_settings()
+    if not fast_seed:
+        fast_seed = bool(settings.get("fastSeed")) or os.environ.get("VPN_FAST_SEED") == "1"
+    if route_links and settings.get("routeLinks", True) and os.access(OPEN_URL_BIN, os.X_OK):
+        env["BROWSER"] = OPEN_URL_BIN
+    env["VPN_ACTIVE_PROFILE"] = profile_slug
+
     subprocess.run(["sudo", "-n", NETNS_BIN, "--profile", profile_slug, "ensure"], check=True)
 
     idx = find_cmd_head_index(cmd)
     bin_name = Path(cmd[idx]).name if idx < len(cmd) else ""
-    if bin_name in FIREFOX_BINS and browser_running_in_netns(bin_name, netns_file):
-        subprocess.run(
-            [
-                "omarchy-notification-send",
-                "-u",
-                "normal",
-                f"VPN ({profile_slug}) {bin_name} is already open",
-                "Use Ctrl+N inside the open VPN Firefox window to open another window.",
-            ],
-            env=env,
-            check=False,
-        )
-        return
+    new_window = False
+    if bin_name in FIREFOX_BINS:
+        profile_dir = PROFILE_ROOT / f"{profile_slug}-{bin_name}"
+        running, legacy_no_remote = find_firefox_in_netns(bin_name, netns_file, profile_dir)
+        if running:
+            if legacy_no_remote:
+                subprocess.run(
+                    [
+                        "omarchy-notification-send",
+                        "-u",
+                        "normal",
+                        f"VPN ({profile_slug}) {bin_name} is already open",
+                        "Restart it once to enable new-window launching, or press Ctrl+N inside it.",
+                    ],
+                    env=env,
+                    check=False,
+                )
+                return
+            # Instance supports isolated remoting: open a new window (or URL) inside it.
+            has_url = any(a.startswith(("http://", "https://")) for a in cmd[idx + 1 :])
+            if not has_url:
+                new_window = True
 
-    cmd = prepare_browser_for_vpn(cmd, env, profile_slug)
+    cmd = prepare_browser_for_vpn(cmd, env, profile_slug, fast_seed=fast_seed, new_window=new_window)
     user_path = env.get("PATH", "/usr/local/bin:/usr/bin")
     full_cmd = [
         "sudo", "-E", "-n", NETNS_BIN, "--profile", profile_slug,
@@ -423,12 +540,36 @@ def launch_in_netns(cmd: list[str], profile_slug: str, workdir: str | None = Non
 def main() -> int:
     args = sys.argv[1:]
     requested_profile = None
-    if len(args) >= 2 and args[0] == "--profile":
-        requested_profile = args[1]
-        args = args[2:]
+    fast_seed = False
+    route_links = True
 
-    if not args or args[0] in {"-h", "--help"}:
-        print("Usage: vpn-launch [--profile <slug>] <desktop-id> | --cmd <command...>", file=sys.stderr)
+    while args:
+        if args[0] == "--version":
+            print(f"vpn-launch {VERSION}")
+            return 0
+        if args[0] in {"-h", "--help"}:
+            print(
+                "Usage: vpn-launch [--profile <slug>] [--fast-seed] [--no-route-links] "
+                "<desktop-id | url | --cmd <command...>>",
+                file=sys.stderr,
+            )
+            return 1
+        if args[0] == "--profile" and len(args) >= 2:
+            requested_profile = args[1]
+            args = args[2:]
+            continue
+        if args[0] == "--fast-seed":
+            fast_seed = True
+            args = args[1:]
+            continue
+        if args[0] == "--no-route-links":
+            route_links = False
+            args = args[1:]
+            continue
+        break
+
+    if not args:
+        print("Usage: vpn-launch [--profile <slug>] <desktop-id | url | --cmd <command...>>", file=sys.stderr)
         return 1
 
     profile_slug = resolve_profile_slug(requested_profile)
@@ -438,20 +579,25 @@ def main() -> int:
         if not cmd:
             print("Missing command after --cmd", file=sys.stderr)
             return 1
-        launch_in_netns(cmd, profile_slug)
+        launch_in_netns(cmd, profile_slug, fast_seed=fast_seed, route_links=route_links)
         return 0
 
-    desktop_id = args[0]
-    desktop_path = find_desktop_file(desktop_id)
+    target = args[0]
+    if target.startswith(("http://", "https://")):
+        browser = default_browser_exec(chromium_only=False) or "firefox"
+        launch_in_netns([browser, target], profile_slug, fast_seed=fast_seed, route_links=route_links)
+        return 0
+
+    desktop_path = find_desktop_file(target)
     if desktop_path is None:
-        print(f"Desktop entry not found: {desktop_id}", file=sys.stderr)
+        print(f"Desktop entry not found: {target}", file=sys.stderr)
         return 1
 
     cmd, terminal, workdir = parse_desktop_entry(desktop_path)
     if terminal:
         cmd = ["xdg-terminal-exec", "-e", *cmd]
 
-    launch_in_netns(cmd, profile_slug, workdir=workdir)
+    launch_in_netns(cmd, profile_slug, workdir=workdir, fast_seed=fast_seed, route_links=route_links)
     return 0
 
 
