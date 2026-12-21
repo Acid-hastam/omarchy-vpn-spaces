@@ -89,7 +89,7 @@ BarWidget {
       actionRefreshTimer.restart()
     } else if (action === "ipinfo") {
       root.close()
-      root.bar.run("xdg-terminal-exec -e bash -c '/usr/local/bin/vpn-launch --profile " + s + " --cmd bash -c \"~/.local/bin/ip-info; read -rp Done...\"'")
+      root.bar.run("xdg-terminal-exec -e bash -c 'sudo -n /usr/local/bin/vpn-netns --profile " + s + " exec-user \"$HOME/.local/bin/ip-info\"; echo; read -rp \"Press Enter to close...\" _'")
     }
   }
 
