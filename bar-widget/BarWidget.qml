@@ -8,8 +8,8 @@ import qs.Ui
 BarWidget {
   id: root
   moduleName: "__PLUGIN_ID__"
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
+  implicitWidth: root.vertical ? root.barSize : button.implicitWidth
+  implicitHeight: root.vertical ? Math.max(root.barSize, button.implicitHeight) : button.implicitHeight
 
   property bool popupOpen: false
   property var profiles: []
@@ -161,7 +161,14 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     active: root.activeCount > 0
-    text: root.activeCount > 0 ? ("\u{F0582} " + Commons.I18n.formatNumber(root.activeCount)) : "\u{F0582}"
+    fixedWidth: root.vertical ? root.barSize : -1
+    horizontalMargin: root.vertical ? 2 : 8.5
+    verticalPadding: root.vertical ? 4 : 6
+    text: {
+      if (root.activeCount <= 0) return "\u{F0582}"
+      var num = Commons.I18n.formatNumber(root.activeCount)
+      return root.vertical ? ("\u{F0582}\n" + num) : ("\u{F0582} " + num)
+    }
     tooltipText: root.activeCount > 0
       ? strings.tn("tooltipActive", root.activeCount).arg(Commons.I18n.formatNumber(root.activeCount))
       : strings.t("tooltipIdle")
