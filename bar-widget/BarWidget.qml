@@ -15,7 +15,6 @@ BarWidget {
   property var profiles: []
   property var statuses: ({})
   property int activeCount: 0
-  property string statusBuf: ""
 
   readonly property string profilesPath: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/omarchy/vpn-spaces/profiles.json"
 
@@ -65,7 +64,6 @@ BarWidget {
     }
     var slugs = []
     for (var i = 0; i < root.profiles.length; i++) slugs.push(root.profiles[i].profile)
-    statusBuf = ""
     var script = 'for s in "$@"; do ' +
       'ns="/var/run/netns/vpn-$s"; ' +
       'if [ ! -e "$ns" ]; then ' +
@@ -113,34 +111,34 @@ BarWidget {
     }
   }
 
+  function applyStatusOutput(rawText) {
+    var nextMap = ({})
+    var upCount = 0
+    var lines = String(rawText || "").split("\n")
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim()
+      if (!line || line.charAt(0) !== "{") continue
+      try {
+        var obj = JSON.parse(line)
+        var slug = root.safeSlug(obj.profile)
+        if (!slug) continue
+        var isUp = obj.up === true
+        if (isUp) upCount++
+        nextMap[slug] = {
+          up: isUp,
+          handshake_age_s: typeof obj.handshake_age_s === "number" ? obj.handshake_age_s : -1
+        }
+      } catch (e) {}
+    }
+    root.statuses = nextMap
+    root.activeCount = upCount
+  }
+
   Process {
     id: statusProbe
-    stdout: SplitParser {
-      onRead: function(line) {
-        root.statusBuf += line + "\n"
-      }
-    }
-    onExited: {
-      var nextMap = ({})
-      var upCount = 0
-      var lines = root.statusBuf.split("\n")
-      for (var i = 0; i < lines.length; i++) {
-        var line = lines[i].trim()
-        if (!line || line.charAt(0) !== "{") continue
-        try {
-          var obj = JSON.parse(line)
-          var slug = root.safeSlug(obj.profile)
-          if (!slug) continue
-          var isUp = obj.up === true
-          if (isUp) upCount++
-          nextMap[slug] = {
-            up: isUp,
-            handshake_age_s: typeof obj.handshake_age_s === "number" ? obj.handshake_age_s : -1
-          }
-        } catch (e) {}
-      }
-      root.statuses = nextMap
-      root.activeCount = upCount
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyStatusOutput(text)
     }
   }
 
@@ -152,9 +150,9 @@ BarWidget {
 
   Timer {
     id: popupPollTimer
-    interval: 5000
+    interval: root.popupOpen ? 4000 : 10000
     repeat: true
-    running: root.popupOpen
+    running: root.profiles.length > 0
     onTriggered: root.refreshStatuses()
   }
 
