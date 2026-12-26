@@ -17,6 +17,10 @@ BarWidget {
   property int activeCount: 0
   property int unknownCount: 0
   property bool probeTimedOut: false
+  property bool probeStreamDone: false
+  property bool probeExited: false
+  property bool probeExitOk: false
+  property string probeOutput: ""
 
   readonly property int maxProfiles: 16
   readonly property int maxStatusOutputBytes: 65536
@@ -74,6 +78,78 @@ BarWidget {
     root.unknownCount = list.length
   }
 
+  function buildProbeScript() {
+    return [
+      "import json, os, re, selectors, subprocess, sys, time",
+      "MAX_BYTES = " + root.perProfileOutputBytes,
+      "TIMEOUT_S = " + root.perProfileTimeoutSecs + ".0",
+      "MAX_PROFILES = " + root.maxProfiles,
+      "LEGACY = {'turkey': 'vpn-tr', 'germany': 'vpn-de'}",
+      "SLUG_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,11}$')",
+      "def emit(profile, state, up=False, hs=-1, ok=False):",
+      "    hs_val = hs if isinstance(hs, int) and not isinstance(hs, bool) else -1",
+      "    print(json.dumps({'profile': profile, 'state': state, 'up': bool(up), 'handshake_age_s': hs_val, 'probe_ok': bool(ok)}), flush=True)",
+      "def kill_wait(proc):",
+      "    proc.kill()",
+      "    try: proc.wait(timeout=1.0)",
+      "    except subprocess.TimeoutExpired: pass",
+      "def probe_one(slug):",
+      "    if not SLUG_RE.fullmatch(slug): return",
+      "    ns = '/var/run/netns/vpn-' + slug",
+      "    if not os.path.exists(ns) and slug in LEGACY:",
+      "        leg = '/var/run/netns/' + LEGACY[slug]",
+      "        if os.path.exists(leg): ns = leg",
+      "    if not os.path.exists(ns):",
+      "        emit(slug, 'down', False, -1, True); return",
+      "    cmd = ['sudo', '-n', '/usr/local/bin/vpn-netns', '--profile', slug, 'status', '--json']",
+      "    try: proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)",
+      "    except OSError: emit(slug, 'unknown'); return",
+      "    sel = selectors.DefaultSelector()",
+      "    sel.register(proc.stdout, selectors.EVENT_READ)",
+      "    buf = bytearray()",
+      "    deadline = time.monotonic() + TIMEOUT_S",
+      "    failed = False",
+      "    try:",
+      "        while True:",
+      "            rem = deadline - time.monotonic()",
+      "            if rem <= 0: failed = True; break",
+      "            if not sel.select(rem): failed = True; break",
+      "            chunk = os.read(proc.stdout.fileno(), MAX_BYTES + 1 - len(buf))",
+      "            if not chunk: break",
+      "            buf.extend(chunk)",
+      "            if len(buf) > MAX_BYTES: failed = True; break",
+      "    except OSError: failed = True",
+      "    finally:",
+      "        sel.close()",
+      "        proc.stdout.close()",
+      "    if failed:",
+      "        kill_wait(proc); emit(slug, 'unknown'); return",
+      "    rc = proc.poll()",
+      "    if rc is None:",
+      "        rem = deadline - time.monotonic()",
+      "        if rem <= 0:",
+      "            kill_wait(proc); emit(slug, 'unknown'); return",
+      "        try: rc = proc.wait(timeout=rem)",
+      "        except subprocess.TimeoutExpired:",
+      "            kill_wait(proc); emit(slug, 'unknown'); return",
+      "    try:",
+      "        text = buf.decode('utf-8').strip()",
+      "        obj = json.loads(text)",
+      "    except (UnicodeDecodeError, ValueError):",
+      "        emit(slug, 'unknown'); return",
+      "    if not isinstance(obj, dict) or obj.get('profile') != slug or not isinstance(obj.get('up'), bool):",
+      "        emit(slug, 'unknown'); return",
+      "    if rc == 0 and obj['up'] is True:",
+      "        emit(slug, 'up', True, obj.get('handshake_age_s', -1), True)",
+      "    elif rc == 1 and obj['up'] is False:",
+      "        emit(slug, 'no-tunnel', False, -1, True)",
+      "    else:",
+      "        emit(slug, 'unknown')",
+      "for raw in sys.argv[1:MAX_PROFILES + 1]:",
+      "    probe_one(raw.strip().lower())"
+    ].join("\n")
+  }
+
   function refreshStatuses() {
     if (statusProbe.running) return
     if (!root.profiles || root.profiles.length === 0) {
@@ -85,36 +161,27 @@ BarWidget {
     var slugs = []
     for (var i = 0; i < root.profiles.length; i++) slugs.push(root.profiles[i].profile)
     root.probeTimedOut = false
-    // Bounded per-profile status probe:
-    // - Never assumes a namespace file means a working WireGuard tunnel.
-    // - Applies a hard deadline and byte cap per profile.
-    // - Reports state="unknown" on any query failure, timeout, or empty output.
-    var script =
-      'set -o pipefail; ' +
-      'for s in "$@"; do ' +
-      '  ns="/var/run/netns/vpn-$s"; ' +
-      '  if [ ! -e "$ns" ]; then ' +
-      '    case "$s" in turkey) [ -e /var/run/netns/vpn-tr ] && ns=/var/run/netns/vpn-tr ;; germany) [ -e /var/run/netns/vpn-de ] && ns=/var/run/netns/vpn-de ;; esac; ' +
-      '  fi; ' +
-      '  if [ -e "$ns" ]; then ' +
-      '    out=""; ' +
-      '    if command -v timeout >/dev/null 2>&1; then ' +
-      '      out=$(timeout -k 1 ' + root.perProfileTimeoutSecs + ' sudo -n /usr/local/bin/vpn-netns --profile "$s" status --json 2>/dev/null | head -c ' + root.perProfileOutputBytes + ' || true); ' +
-      '    else ' +
-      '      out=$(sudo -n /usr/local/bin/vpn-netns --profile "$s" status --json 2>/dev/null | head -c ' + root.perProfileOutputBytes + ' || true); ' +
-      '    fi; ' +
-      '    if [ -n "$out" ]; then ' +
-      '      printf "%s\\n" "$out" | head -n 1; ' +
-      '    else ' +
-      '      printf "{\\"profile\\":\\"%s\\",\\"state\\":\\"unknown\\",\\"up\\":false,\\"handshake_age_s\\":-1}\\n" "$s"; ' +
-      '    fi; ' +
-      '  else ' +
-      '    printf "{\\"profile\\":\\"%s\\",\\"state\\":\\"down\\",\\"up\\":false,\\"handshake_age_s\\":-1}\\n" "$s"; ' +
-      '  fi; ' +
-      'done | head -c ' + root.maxStatusOutputBytes
-    statusProbe.command = ["bash", "-c", script, "bash"].concat(slugs)
+    root.probeStreamDone = false
+    root.probeExited = false
+    root.probeExitOk = false
+    root.probeOutput = ""
+    // Run a direct (no-shell) bounded probe per profile that enforces:
+    // - monotonic per-profile deadline (kills hung child),
+    // - streaming byte limit (rejects oversized/truncated output),
+    // - strict exit-code + JSON consistency (rc==0 for up, rc==1 for no-tunnel).
+    statusProbe.command = ["python3", "-c", root.buildProbeScript()].concat(slugs)
     probeTimeoutTimer.restart()
     statusProbe.running = true
+  }
+
+  function maybeFinalizeProbe() {
+    if (!root.probeStreamDone || !root.probeExited) return
+    probeTimeoutTimer.stop()
+    if (root.probeTimedOut || !root.probeExitOk || root.probeOutput.length > root.maxStatusOutputBytes) {
+      root.markAllUnknown()
+      return
+    }
+    root.applyStatusOutput(root.probeOutput)
   }
 
   function runAction(action, slug) {
@@ -158,45 +225,40 @@ BarWidget {
   }
 
   function applyStatusOutput(rawText) {
-    probeTimeoutTimer.stop()
-    if (root.probeTimedOut) return
-
     var allowed = ({})
     var nextMap = ({})
     var list = root.profiles || []
     for (var p = 0; p < list.length; p++) {
       var pSlug = list[p].profile
       allowed[pSlug] = true
-      // Fail closed: any missing or unparseable result stays "unknown".
+      // Fail closed: any missing, rejected, or unparseable result stays "unknown".
       nextMap[pSlug] = { state: "unknown", up: false, handshake_age_s: -1 }
     }
 
-    var bounded = String(rawText || "").slice(0, root.maxStatusOutputBytes)
-    var lines = bounded.split("\n")
-    var limit = Math.min(lines.length, root.maxProfiles * 2)
-    for (var i = 0; i < limit; i++) {
-      var line = lines[i].trim()
-      if (!line || line.charAt(0) !== "{") continue
-      try {
-        var obj = JSON.parse(line)
-        var slug = root.safeSlug(obj.profile)
-        if (!slug || !allowed[slug]) continue
-        var state = "unknown"
-        if (obj.state === "unknown") {
-          state = "unknown"
-        } else if (obj.up === true) {
-          state = "up"
-        } else if (obj.netns_exists === true && obj.up === false) {
-          state = "no-tunnel"
-        } else if (obj.state === "down" || obj.up === false) {
-          state = "down"
-        }
-        nextMap[slug] = {
-          state: state,
-          up: state === "up",
-          handshake_age_s: typeof obj.handshake_age_s === "number" ? obj.handshake_age_s : -1
-        }
-      } catch (e) {}
+    var text = String(rawText || "")
+    if (text.length <= root.maxStatusOutputBytes) {
+      var lines = text.split("\n")
+      var limit = Math.min(lines.length, root.maxProfiles * 2)
+      for (var i = 0; i < limit; i++) {
+        var line = lines[i].trim()
+        if (!line || line.charAt(0) !== "{") continue
+        try {
+          var obj = JSON.parse(line)
+          var slug = root.safeSlug(obj.profile)
+          if (!slug || !allowed[slug]) continue
+          var state = "unknown"
+          if (obj.probe_ok === true) {
+            if (obj.state === "up" && obj.up === true) state = "up"
+            else if (obj.state === "no-tunnel" && obj.up === false) state = "no-tunnel"
+            else if (obj.state === "down" && obj.up === false) state = "down"
+          }
+          nextMap[slug] = {
+            state: state,
+            up: state === "up",
+            handshake_age_s: typeof obj.handshake_age_s === "number" ? obj.handshake_age_s : -1
+          }
+        } catch (e) {}
+      }
     }
 
     var upCount = 0
@@ -215,7 +277,16 @@ BarWidget {
     id: statusProbe
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.applyStatusOutput(text)
+      onStreamFinished: {
+        root.probeOutput = String(text || "").slice(0, root.maxStatusOutputBytes + 1)
+        root.probeStreamDone = true
+        root.maybeFinalizeProbe()
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      root.probeExitOk = (exitCode === 0 && exitStatus === 0)
+      root.probeExited = true
+      root.maybeFinalizeProbe()
     }
   }
 
