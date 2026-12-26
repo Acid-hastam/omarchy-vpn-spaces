@@ -66,7 +66,9 @@ The installer checks dependencies, finds your WireGuard profiles (NetworkManager
 ## Security
 
 - No keys or endpoints are stored in this repository. Configs are written to `/etc/vpn-netns/<slug>.conf` (`0600 root:root`).
-- Passwordless `sudoers` only covers `/usr/local/bin/vpn-netns`, and `exec-user` drops back to your non-root user with `setpriv` before starting any app.
+- Passwordless `sudoers` only covers `/usr/local/bin/vpn-netns` **without `SETENV`**, resets environment/PATH inside `vpn-netns`, and derives namespace/interface names solely from validated slugs.
+- `vpn-launch` passes desktop session variables as argv to `/usr/bin/env` **after** `exec-user` drops back to your non-root user with `setpriv`.
+- Mutating operations (`up`, `ensure`, `restart`, `down`, and the ensure phase of `exec-user`) are serialized with `flock`, and failed setups roll back partial interfaces/namespaces.
 - Original cloned dock files are backed up in `.vpn-spaces-backup/` so `uninstall` restores them cleanly.
 
 ---

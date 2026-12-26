@@ -5,11 +5,19 @@
 # own namespace.
 
 set -euo pipefail
+umask 077
+IFS=$' \t\n'
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin"
+unset BASH_ENV ENV LD_PRELOAD LD_LIBRARY_PATH PYTHONPATH PYTHONHOME
 
-VERSION="2.0.0"
+VERSION="2.0.1"
 CONFIG_DIR="/etc/vpn-netns"
 DEFAULT_PROFILE_FILE="${CONFIG_DIR}/default-profile"
-STALE_HANDSHAKE_SECS="${VPN_STALE_HANDSHAKE_SECS:-240}"
+STALE_HANDSHAKE_SECS="240"
+if [[ "${VPN_STALE_HANDSHAKE_SECS:-}" =~ ^[0-9]+$ ]]; then
+    STALE_HANDSHAKE_SECS="$VPN_STALE_HANDSHAKE_SECS"
+fi
+_VPN_CLEANUP_NEEDED=0
 
 resolve_default_profile() {
     if [[ -n "${VPN_PROFILE:-}" ]]; then
@@ -63,25 +71,23 @@ fi
 
 # Preserve legacy v1.x namespace/interface names when already active on the host
 # (prevents duplicate vpn-turkey/vpn-tr tunnels sharing the same WireGuard key).
-if [[ -z "${NS_NAME:-}" ]]; then
-    case "$PROFILE" in
-        turkey)
-            if [[ -e /var/run/netns/vpn-tr && ! -e /var/run/netns/vpn-turkey ]]; then
-                NS_NAME="vpn-tr"
-                WG_IFACE="${WG_IFACE:-wg-tr}"
-            fi
-            ;;
-        germany)
-            if [[ -e /var/run/netns/vpn-de && ! -e /var/run/netns/vpn-germany ]]; then
-                NS_NAME="vpn-de"
-                WG_IFACE="${WG_IFACE:-wg-de}"
-            fi
-            ;;
-    esac
-fi
-
-NS_NAME="${NS_NAME:-vpn-${PROFILE}}"
-WG_IFACE="${WG_IFACE:-wg-${PROFILE}}"
+# Always derive NS_NAME/WG_IFACE from the validated PROFILE (never caller env).
+NS_NAME="vpn-${PROFILE}"
+WG_IFACE="wg-${PROFILE}"
+case "$PROFILE" in
+    turkey)
+        if [[ -e /var/run/netns/vpn-tr && ! -e /var/run/netns/vpn-turkey ]]; then
+            NS_NAME="vpn-tr"
+            WG_IFACE="wg-tr"
+        fi
+        ;;
+    germany)
+        if [[ -e /var/run/netns/vpn-de && ! -e /var/run/netns/vpn-germany ]]; then
+            NS_NAME="vpn-de"
+            WG_IFACE="wg-de"
+        fi
+        ;;
+esac
 CONF_FILE="${CONFIG_DIR}/${PROFILE}.conf"
 ORIG_ARGS=("--profile" "$PROFILE" "$@")
 
@@ -291,12 +297,23 @@ has_ipv6_allowed() {
     [[ "${WG_ALLOWED_IPS:-}" == *:* ]]
 }
 
+acquire_lock() {
+    mkdir -p /run/lock
+    local lock_file="/run/lock/vpn-netns-${PROFILE}.lock"
+    exec 9>"$lock_file"
+    flock -w 15 9 || die "Timed out waiting for lock on profile '$PROFILE'."
+}
+
+release_lock() {
+    exec 9>&- 2>/dev/null || true
+}
+
 has_route_for_family() {
     local fam="$1"
     if [[ "$fam" == "4" ]]; then
-        ip -4 -n "$NS_NAME" route show | grep -qF "dev $WG_IFACE"
+        ip -4 -n "$NS_NAME" route show | grep -qE "dev ${WG_IFACE}([[:space:]]|$)"
     else
-        ip -6 -n "$NS_NAME" route show | grep -qF "dev $WG_IFACE"
+        ip -6 -n "$NS_NAME" route show | grep -qE "dev ${WG_IFACE}([[:space:]]|$)"
     fi
 }
 
@@ -433,7 +450,7 @@ write_netns_dns() {
     # /etc/netns/<ns>/resolv.conf over WireGuard instead of the host ISP DNS.
     if [[ -f /etc/nsswitch.conf ]]; then
         sed -E \
-            's/[[:space:]]+resolve([[:space:]]+\[[^]]*\])?//g; s/(hosts:[[:space:]]*)resolve([[:space:]]+\[[^]]*\])?[[:space:]]*/\1/g' \
+            '/^hosts:/ s/[[:space:]]+resolve([[:space:]]*\[[^]]*\])?//g; /^hosts:/ s/^(hosts:[[:space:]]*)resolve([[:space:]]*\[[^]]*\])?[[:space:]]*/\1/' \
             /etc/nsswitch.conf > "/etc/netns/${NS_NAME}/nsswitch.conf"
     fi
 }
@@ -452,56 +469,82 @@ refresh_endpoint_if_stale() {
     new_ep="$(format_endpoint "$new_ip" "$WG_ENDPOINT_PORT")"
     cur_ep="$(current_endpoint)"
     if [[ -n "$cur_ep" && "$cur_ep" != "$new_ep" ]]; then
-        log "Refreshing stale endpoint for '$NS_NAME': $cur_ep -> $new_ep"
+        log "Refreshing stale endpoint for '$NS_NAME': $cur_ep -> $new_ep" >&2
         ip netns exec "$NS_NAME" wg set "$WG_IFACE" peer "$WG_PEER_PUBKEY" endpoint "$new_ep" || true
     fi
 }
 
-cmd_up() {
-    require_root
-    load_conf
-
-    if netns_exists || ip link show dev "$WG_IFACE" &>/dev/null; then
-        cmd_down >/dev/null 2>&1 || true
+_on_up_exit() {
+    local rc=$?
+    if (( rc != 0 && _VPN_CLEANUP_NEEDED == 1 )); then
+        warn "Setup failed for '$NS_NAME'; cleaning up partial state..."
+        _cmd_down_locked >/dev/null 2>&1 || true
     fi
+}
+
+_cmd_down_locked() {
+    [[ "$NS_NAME" =~ ^vpn-[a-z0-9][a-z0-9_-]{0,11}$ ]] || die "Refusing unsafe namespace name: $NS_NAME"
+    ip link delete dev "$WG_IFACE" 2>/dev/null || true
+    if netns_exists; then
+        ip netns delete "$NS_NAME" || true
+    fi
+    rm -rf -- "/etc/netns/${NS_NAME}" || true
+    log "Namespace '$NS_NAME' removed."
+}
+
+_cmd_up_locked() {
+    load_conf
 
     check_subnet_collisions "$WG_ADDRESS"
 
+    # Resolve endpoint before tearing down an existing healthy namespace.
     local endpoint_ip endpoint_str
     endpoint_ip="$(resolve_endpoint_ip "$WG_ENDPOINT_HOST")"
     endpoint_str="$(format_endpoint "$endpoint_ip" "$WG_ENDPOINT_PORT")"
 
+    if netns_exists || ip link show dev "$WG_IFACE" &>/dev/null; then
+        _cmd_down_locked >/dev/null 2>&1 || true
+    fi
+
     log "Creating network namespace '$NS_NAME' with WireGuard '$PROFILE' ($endpoint_str)..."
+    _VPN_CLEANUP_NEEDED=1
+    trap _on_up_exit EXIT
     ip netns add "$NS_NAME"
     attach_wg_iface "$endpoint_str"
     write_netns_dns
+    _VPN_CLEANUP_NEEDED=0
+    trap - EXIT
 
     log "Namespace '$NS_NAME' is up."
 }
 
+cmd_up() {
+    require_root
+    acquire_lock
+    _cmd_up_locked
+}
+
 cmd_ensure() {
     require_root
+    acquire_lock
     load_conf
     if is_healthy 0; then
         refresh_endpoint_if_stale
         return 0
     fi
-    cmd_up
+    _cmd_up_locked
 }
 
 cmd_restart() {
     require_root
-    cmd_up
+    acquire_lock
+    _cmd_up_locked
 }
 
 cmd_down() {
     require_root
-    ip link delete dev "$WG_IFACE" 2>/dev/null || true
-    if netns_exists; then
-        ip netns delete "$NS_NAME" || true
-    fi
-    rm -rf "/etc/netns/${NS_NAME}" || true
-    log "Namespace '$NS_NAME' removed."
+    acquire_lock
+    _cmd_down_locked
 }
 
 cmd_health() {
@@ -535,9 +578,15 @@ cmd_status() {
 
     load_conf 2>/dev/null || true
 
-    local up=0 hs_age=-1 ep="" ipv6_disabled="" nss_leak=0
+    local ns_exists=0 iface_present=0 up=0 hs_age=-1 ep="" ipv6_disabled="" nss_leak=0
     if netns_exists; then
-        up=1
+        ns_exists=1
+        if ip -n "$NS_NAME" link show dev "$WG_IFACE" &>/dev/null; then
+            iface_present=1
+        fi
+        if is_healthy 0; then
+            up=1
+        fi
         hs_age="$(latest_handshake_age)"
         ep="$(current_endpoint)"
         ipv6_disabled="$(ip netns exec "$NS_NAME" sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo "")"
@@ -549,14 +598,16 @@ cmd_status() {
     fi
 
     if (( json_mode )); then
-        python3 - "$PROFILE" "$NS_NAME" "$WG_IFACE" "$up" "$hs_age" "$ep" "$ipv6_disabled" "$nss_leak" "$VERSION" <<'PY'
+        python3 - "$PROFILE" "$NS_NAME" "$WG_IFACE" "$ns_exists" "$iface_present" "$up" "$hs_age" "$ep" "$ipv6_disabled" "$nss_leak" "$VERSION" <<'PY'
 import json, sys
-profile, ns, iface, up, hs_age, ep, ipv6_dis, nss_leak, ver = sys.argv[1:]
+profile, ns, iface, ns_exists, iface_present, up, hs_age, ep, ipv6_dis, nss_leak, ver = sys.argv[1:]
 print(json.dumps({
     "version": ver,
     "profile": profile,
     "netns": ns,
     "iface": iface,
+    "netns_exists": ns_exists == "1",
+    "iface_present": iface_present == "1",
     "up": up == "1",
     "handshake_age_s": int(hs_age) if hs_age.lstrip("-").isdigit() else -1,
     "endpoint": ep,
@@ -567,7 +618,7 @@ PY
         (( up )) && return 0 || return 1
     fi
 
-    if (( ! up )); then
+    if (( ! ns_exists )); then
         printf 'Namespace "%s" (%s) is DOWN.\n' "$NS_NAME" "$PROFILE"
         return 1
     fi
@@ -630,12 +681,14 @@ cmd_exec_user() {
     [[ -n "$target_user" && "$target_user" != "root" ]] || die "exec-user must be invoked via sudo from a non-root user."
     [[ $# -ge 1 ]] || die "Usage: vpn-netns [--profile <slug>] exec-user <command> [args...]"
 
+    acquire_lock
     load_conf
     if ! is_healthy 0; then
-        cmd_up >/dev/null
+        _cmd_up_locked >/dev/null
     else
         refresh_endpoint_if_stale
     fi
+    release_lock
 
     local target_uid target_gid target_home
     target_uid="$(id -u "$target_user")"

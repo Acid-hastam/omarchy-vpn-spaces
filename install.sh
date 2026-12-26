@@ -22,7 +22,7 @@ EOF
     esac
 done
 
-REQUIRED=(ip wg nsenter setpriv python3 sudo)
+REQUIRED=(ip wg nsenter setpriv flock python3 sudo)
 MISSING=()
 for bin in "${REQUIRED[@]}"; do
     if ! command -v "$bin" >/dev/null 2>&1; then

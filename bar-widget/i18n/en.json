@@ -3,11 +3,20 @@
   "noProfiles": "No VPN profiles configured.",
   "tooltipIdle": "VPN Spaces — no namespaces active",
   "tooltipActive": {
-    "one": "VPN Spaces — %1 active namespace",
-    "other": "VPN Spaces — %1 active namespaces"
+    "one": "VPN Spaces — %1 verified tunnel active",
+    "other": "VPN Spaces — %1 verified tunnels active"
   },
+  "tooltipUnknown": {
+    "one": "VPN Spaces — %1 namespace unverified",
+    "other": "VPN Spaces — %1 namespaces unverified"
+  },
+  "tooltipActiveUnknown": "VPN Spaces — %1 active, %2 unverified",
   "statusUp": "UP",
   "statusDown": "DOWN",
+  "statusNoTunnel": "NO TUNNEL",
+  "statusUnknown": "UNKNOWN",
+  "statusNoTunnelHint": "Namespace exists, tunnel inactive",
+  "statusUnknownHint": "Status query failed or timed out",
   "handshakeNone": "No handshake",
   "handshakeAgo": "Handshake %1s ago",
   "actionUp": "Start",

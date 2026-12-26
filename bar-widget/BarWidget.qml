@@ -8,15 +8,21 @@ import qs.Ui
 BarWidget {
   id: root
   moduleName: "__PLUGIN_ID__"
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
+  implicitWidth: root.vertical ? root.barSize : button.implicitWidth
+  implicitHeight: root.vertical ? Math.max(root.barSize, button.implicitHeight) : button.implicitHeight
 
   property bool popupOpen: false
   property var profiles: []
   property var statuses: ({})
   property int activeCount: 0
-  property string statusBuf: ""
+  property int unknownCount: 0
+  property bool probeTimedOut: false
 
+  readonly property int maxProfiles: 16
+  readonly property int maxStatusOutputBytes: 65536
+  readonly property int perProfileOutputBytes: 4096
+  readonly property int perProfileTimeoutSecs: 3
+  readonly property int probeDeadlineMs: 6000
   readonly property string profilesPath: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/omarchy/vpn-spaces/profiles.json"
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
@@ -35,7 +41,7 @@ BarWidget {
       var parsed = JSON.parse(String(rawText || "[]"))
       if (Array.isArray(parsed)) {
         var clean = []
-        for (var i = 0; i < parsed.length && i < 16; i++) {
+        for (var i = 0; i < parsed.length && i < root.maxProfiles; i++) {
           var item = parsed[i]
           if (!item || typeof item !== "object") continue
           var slug = safeSlug(item.profile)
@@ -54,6 +60,18 @@ BarWidget {
     root.profiles = []
     root.statuses = ({})
     root.activeCount = 0
+    root.unknownCount = 0
+  }
+
+  function markAllUnknown() {
+    var nextMap = ({})
+    var list = root.profiles || []
+    for (var i = 0; i < list.length; i++) {
+      nextMap[list[i].profile] = { state: "unknown", up: false, handshake_age_s: -1 }
+    }
+    root.statuses = nextMap
+    root.activeCount = 0
+    root.unknownCount = list.length
   }
 
   function refreshStatuses() {
@@ -61,23 +79,41 @@ BarWidget {
     if (!root.profiles || root.profiles.length === 0) {
       root.statuses = ({})
       root.activeCount = 0
+      root.unknownCount = 0
       return
     }
     var slugs = []
     for (var i = 0; i < root.profiles.length; i++) slugs.push(root.profiles[i].profile)
-    statusBuf = ""
-    var script = 'for s in "$@"; do ' +
-      'ns="/var/run/netns/vpn-$s"; ' +
-      'if [ ! -e "$ns" ]; then ' +
-      '  case "$s" in turkey) [ -e /var/run/netns/vpn-tr ] && ns=/var/run/netns/vpn-tr ;; germany) [ -e /var/run/netns/vpn-de ] && ns=/var/run/netns/vpn-de ;; esac; ' +
-      'fi; ' +
-      'if [ -e "$ns" ]; then ' +
-      '  out=$(sudo -n /usr/local/bin/vpn-netns --profile "$s" status --json 2>/dev/null || true); ' +
-      '  if [ -n "$out" ]; then printf "%s\\n" "$out"; ' +
-      '  else printf "{\\"profile\\":\\"%s\\",\\"up\\":true,\\"handshake_age_s\\":-1}\\n" "$s"; fi; ' +
-      'else printf "{\\"profile\\":\\"%s\\",\\"up\\":false,\\"handshake_age_s\\":-1}\\n" "$s"; fi; ' +
-      'done'
+    root.probeTimedOut = false
+    // Bounded per-profile status probe:
+    // - Never assumes a namespace file means a working WireGuard tunnel.
+    // - Applies a hard deadline and byte cap per profile.
+    // - Reports state="unknown" on any query failure, timeout, or empty output.
+    var script =
+      'set -o pipefail; ' +
+      'for s in "$@"; do ' +
+      '  ns="/var/run/netns/vpn-$s"; ' +
+      '  if [ ! -e "$ns" ]; then ' +
+      '    case "$s" in turkey) [ -e /var/run/netns/vpn-tr ] && ns=/var/run/netns/vpn-tr ;; germany) [ -e /var/run/netns/vpn-de ] && ns=/var/run/netns/vpn-de ;; esac; ' +
+      '  fi; ' +
+      '  if [ -e "$ns" ]; then ' +
+      '    out=""; ' +
+      '    if command -v timeout >/dev/null 2>&1; then ' +
+      '      out=$(timeout -k 1 ' + root.perProfileTimeoutSecs + ' sudo -n /usr/local/bin/vpn-netns --profile "$s" status --json 2>/dev/null | head -c ' + root.perProfileOutputBytes + ' || true); ' +
+      '    else ' +
+      '      out=$(sudo -n /usr/local/bin/vpn-netns --profile "$s" status --json 2>/dev/null | head -c ' + root.perProfileOutputBytes + ' || true); ' +
+      '    fi; ' +
+      '    if [ -n "$out" ]; then ' +
+      '      printf "%s\\n" "$out" | head -n 1; ' +
+      '    else ' +
+      '      printf "{\\"profile\\":\\"%s\\",\\"state\\":\\"unknown\\",\\"up\\":false,\\"handshake_age_s\\":-1}\\n" "$s"; ' +
+      '    fi; ' +
+      '  else ' +
+      '    printf "{\\"profile\\":\\"%s\\",\\"state\\":\\"down\\",\\"up\\":false,\\"handshake_age_s\\":-1}\\n" "$s"; ' +
+      '  fi; ' +
+      'done | head -c ' + root.maxStatusOutputBytes
     statusProbe.command = ["bash", "-c", script, "bash"].concat(slugs)
+    probeTimeoutTimer.restart()
     statusProbe.running = true
   }
 
@@ -95,7 +131,14 @@ BarWidget {
 
   function statusFor(slug) {
     var m = root.statuses || ({})
-    return m[slug] || { up: false, handshake_age_s: -1 }
+    return m[slug] || { state: "unknown", up: false, handshake_age_s: -1 }
+  }
+
+  function stateLabel(state) {
+    if (state === "up") return strings.t("statusUp")
+    if (state === "down") return strings.t("statusDown")
+    if (state === "no-tunnel") return strings.t("statusNoTunnel")
+    return strings.t("statusUnknown")
   }
 
   FileView {
@@ -109,38 +152,82 @@ BarWidget {
       if (root.profiles.length === 0) {
         root.statuses = ({})
         root.activeCount = 0
+        root.unknownCount = 0
       }
     }
   }
 
+  function applyStatusOutput(rawText) {
+    probeTimeoutTimer.stop()
+    if (root.probeTimedOut) return
+
+    var allowed = ({})
+    var nextMap = ({})
+    var list = root.profiles || []
+    for (var p = 0; p < list.length; p++) {
+      var pSlug = list[p].profile
+      allowed[pSlug] = true
+      // Fail closed: any missing or unparseable result stays "unknown".
+      nextMap[pSlug] = { state: "unknown", up: false, handshake_age_s: -1 }
+    }
+
+    var bounded = String(rawText || "").slice(0, root.maxStatusOutputBytes)
+    var lines = bounded.split("\n")
+    var limit = Math.min(lines.length, root.maxProfiles * 2)
+    for (var i = 0; i < limit; i++) {
+      var line = lines[i].trim()
+      if (!line || line.charAt(0) !== "{") continue
+      try {
+        var obj = JSON.parse(line)
+        var slug = root.safeSlug(obj.profile)
+        if (!slug || !allowed[slug]) continue
+        var state = "unknown"
+        if (obj.state === "unknown") {
+          state = "unknown"
+        } else if (obj.up === true) {
+          state = "up"
+        } else if (obj.netns_exists === true && obj.up === false) {
+          state = "no-tunnel"
+        } else if (obj.state === "down" || obj.up === false) {
+          state = "down"
+        }
+        nextMap[slug] = {
+          state: state,
+          up: state === "up",
+          handshake_age_s: typeof obj.handshake_age_s === "number" ? obj.handshake_age_s : -1
+        }
+      } catch (e) {}
+    }
+
+    var upCount = 0
+    var unkCount = 0
+    for (var k = 0; k < list.length; k++) {
+      var st = nextMap[list[k].profile]
+      if (st.state === "up") upCount++
+      else if (st.state === "unknown" || st.state === "no-tunnel") unkCount++
+    }
+    root.statuses = nextMap
+    root.activeCount = upCount
+    root.unknownCount = unkCount
+  }
+
   Process {
     id: statusProbe
-    stdout: SplitParser {
-      onRead: function(line) {
-        root.statusBuf += line + "\n"
-      }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyStatusOutput(text)
     }
-    onExited: {
-      var nextMap = ({})
-      var upCount = 0
-      var lines = root.statusBuf.split("\n")
-      for (var i = 0; i < lines.length; i++) {
-        var line = lines[i].trim()
-        if (!line || line.charAt(0) !== "{") continue
-        try {
-          var obj = JSON.parse(line)
-          var slug = root.safeSlug(obj.profile)
-          if (!slug) continue
-          var isUp = obj.up === true
-          if (isUp) upCount++
-          nextMap[slug] = {
-            up: isUp,
-            handshake_age_s: typeof obj.handshake_age_s === "number" ? obj.handshake_age_s : -1
-          }
-        } catch (e) {}
+  }
+
+  Timer {
+    id: probeTimeoutTimer
+    interval: root.probeDeadlineMs
+    onTriggered: {
+      if (statusProbe.running) {
+        root.probeTimedOut = true
+        statusProbe.running = false
+        root.markAllUnknown()
       }
-      root.statuses = nextMap
-      root.activeCount = upCount
     }
   }
 
@@ -152,9 +239,9 @@ BarWidget {
 
   Timer {
     id: popupPollTimer
-    interval: 5000
+    interval: root.popupOpen ? 4000 : 10000
     repeat: true
-    running: root.popupOpen
+    running: root.profiles.length > 0
     onTriggered: root.refreshStatuses()
   }
 
@@ -163,10 +250,30 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     active: root.activeCount > 0
-    text: root.activeCount > 0 ? ("\u{F0582} " + Commons.I18n.formatNumber(root.activeCount)) : "\u{F0582}"
-    tooltipText: root.activeCount > 0
-      ? strings.tn("tooltipActive", root.activeCount).arg(Commons.I18n.formatNumber(root.activeCount))
-      : strings.t("tooltipIdle")
+    fixedWidth: root.vertical ? root.barSize : -1
+    horizontalMargin: root.vertical ? 2 : 8.5
+    verticalPadding: root.vertical ? 4 : 6
+    text: {
+      if (root.activeCount > 0) {
+        var num = Commons.I18n.formatNumber(root.activeCount)
+        return root.vertical ? ("\u{F0582}\n" + num) : ("\u{F0582} " + num)
+      }
+      if (root.unknownCount > 0) {
+        return root.vertical ? "\u{F0582}\n?" : "\u{F0582} ?"
+      }
+      return "\u{F0582}"
+    }
+    tooltipText: {
+      if (root.activeCount > 0 && root.unknownCount > 0)
+        return strings.t("tooltipActiveUnknown")
+          .arg(Commons.I18n.formatNumber(root.activeCount))
+          .arg(Commons.I18n.formatNumber(root.unknownCount))
+      if (root.activeCount > 0)
+        return strings.tn("tooltipActive", root.activeCount).arg(Commons.I18n.formatNumber(root.activeCount))
+      if (root.unknownCount > 0)
+        return strings.tn("tooltipUnknown", root.unknownCount).arg(Commons.I18n.formatNumber(root.unknownCount))
+      return strings.t("tooltipIdle")
+    }
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
         root.refreshStatuses()
@@ -228,8 +335,11 @@ BarWidget {
         delegate: Rectangle {
           required property var modelData
           readonly property var st: root.statusFor(modelData.profile)
-          readonly property bool isUp: st.up === true
-          readonly property int hsAge: st.handshake_age_s
+          readonly property string state: String(st.state || "unknown")
+          readonly property bool isUp: state === "up"
+          readonly property bool isDown: state === "down"
+          readonly property bool isNsPresent: state === "up" || state === "no-tunnel" || state === "unknown"
+          readonly property int hsAge: typeof st.handshake_age_s === "number" ? st.handshake_age_s : -1
 
           width: column.width
           height: rowCol.implicitHeight + Style.space(12)
@@ -259,20 +369,24 @@ BarWidget {
 
               Text {
                 textFormat: Text.PlainText
-                text: isUp ? strings.t("statusUp") : strings.t("statusDown")
+                text: root.stateLabel(state)
                 color: isUp ? Commons.Color.accent : Commons.Color.popups.text
-                opacity: isUp ? 1.0 : 0.55
+                opacity: isUp ? 1.0 : (isDown ? 0.55 : 0.85)
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
               }
             }
 
             Text {
-              visible: isUp
+              visible: isUp || state === "no-tunnel" || state === "unknown"
               textFormat: Text.PlainText
-              text: hsAge >= 0
-                ? strings.t("handshakeAgo").arg(Commons.I18n.formatNumber(hsAge))
-                : strings.t("handshakeNone")
+              text: {
+                if (state === "unknown") return strings.t("statusUnknownHint")
+                if (state === "no-tunnel") return strings.t("statusNoTunnelHint")
+                return hsAge >= 0
+                  ? strings.t("handshakeAgo").arg(Commons.I18n.formatNumber(hsAge))
+                  : strings.t("handshakeNone")
+              }
               color: Commons.Color.popups.text
               opacity: 0.72
               font.family: Style.font.family
@@ -283,17 +397,17 @@ BarWidget {
               spacing: Style.space(6)
 
               Button {
-                visible: !isUp
+                visible: isDown
                 text: strings.t("actionUp")
                 onClicked: root.runAction("up", modelData.profile)
               }
               Button {
-                visible: isUp
+                visible: isNsPresent
                 text: strings.t("actionRestart")
                 onClicked: root.runAction("restart", modelData.profile)
               }
               Button {
-                visible: isUp
+                visible: isNsPresent
                 text: strings.t("actionDown")
                 onClicked: root.runAction("down", modelData.profile)
               }

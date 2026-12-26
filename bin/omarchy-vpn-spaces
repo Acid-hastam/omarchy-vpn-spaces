@@ -18,7 +18,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BIN_DIR = REPO_ROOT / "bin"
@@ -46,6 +46,7 @@ REQUIRED_DEPS = [
     ("wg", "wireguard-tools"),
     ("nsenter", "util-linux"),
     ("setpriv", "util-linux"),
+    ("flock", "util-linux"),
     ("python3", "python"),
     ("sudo", "sudo"),
 ]
@@ -481,8 +482,9 @@ def render_sudoers(username: str, slugs: list[str]) -> str:
         "/usr/local/bin/vpn-netns exec-user *",
     ]
     for slug in slugs:
-        rules.append(f"/usr/local/bin/vpn-netns --profile {slug} *")
-    return f"{username} ALL=(root) NOPASSWD: SETENV: " + ", ".join(rules) + "\n"
+        if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,11}", slug):
+            rules.append(f"/usr/local/bin/vpn-netns --profile {slug} *")
+    return f"{username} ALL=(root) NOPASSWD: " + ", ".join(rules) + "\n"
 
 
 def ensure_cloned_dock() -> Path:
@@ -610,7 +612,24 @@ def load_ui_profiles() -> list[dict[str, str]]:
 
 
 def configured_slugs() -> list[str]:
-    return [str(x["profile"]) for x in load_ui_profiles()]
+    slugs: list[str] = []
+    for x in load_ui_profiles():
+        s = str(x["profile"]).strip().lower()
+        if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,11}", s):
+            slugs.append(s)
+    return slugs
+
+
+def resolve_netns_path(slug: str) -> Path:
+    default_path = Path(f"/var/run/netns/vpn-{slug}")
+    if default_path.exists():
+        return default_path
+    legacy = {"turkey": "vpn-tr", "germany": "vpn-de"}.get(slug)
+    if legacy:
+        legacy_path = Path(f"/var/run/netns/{legacy}")
+        if legacy_path.exists():
+            return legacy_path
+    return default_path
 
 
 def save_ui_profiles(ui_profiles: list[dict[str, str]]) -> None:
@@ -1181,9 +1200,9 @@ def cmd_profiles(_args: argparse.Namespace) -> int:
         print("No profiles configured yet. Run 'omarchy-vpn-spaces install'.")
         return 1
     for p in data:
-        ns_up = Path(f"/var/run/netns/vpn-{p['profile']}").exists()
-        state = "UP" if ns_up else "DOWN"
-        print(f"- {p['label']} (profile={p['profile']}, netns=vpn-{p['profile']}, state={state})")
+        ns_path = resolve_netns_path(p["profile"])
+        state = "UP" if ns_path.exists() else "DOWN"
+        print(f"- {p['label']} (profile={p['profile']}, netns={ns_path.name}, state={state})")
     return 0
 
 
@@ -1207,7 +1226,8 @@ def cmd_status(args: argparse.Namespace) -> int:
                     continue
                 except ValueError:
                     pass
-            items.append({"profile": slug, "netns": f"vpn-{slug}", "up": Path(f"/var/run/netns/vpn-{slug}").exists()})
+            ns_path = resolve_netns_path(slug)
+            items.append({"profile": slug, "netns": ns_path.name, "netns_exists": ns_path.exists(), "up": False})
         print(json.dumps(items, indent=2))
         return 0
     for slug in slugs:

@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 NETNS_BIN = "/usr/local/bin/vpn-netns"
 OPEN_URL_BIN = "/usr/local/bin/vpn-open-url"
 PROFILE_ROOT = Path.home() / ".local" / "share" / "vpn-profiles"
@@ -326,14 +326,15 @@ def sanitize_firefox_profile(dst: Path) -> None:
         user_js.write_text((existing.rstrip("\n") + "\n" + marker + "\n").lstrip("\n"), encoding="utf-8")
 
 
-def seed_firefox_profile(bin_name: str, dst: Path, fast_seed: bool = False) -> None:
+def seed_firefox_profile(bin_name: str, dst: Path, fast_seed: bool = False, is_running: bool = False) -> None:
     if (dst / "prefs.js").is_file():
-        sanitize_firefox_profile(dst)
+        if not is_running:
+            sanitize_firefox_profile(dst)
         return
     src = find_default_firefox_profile(FIREFOX_BINS[bin_name])
     dst.parent.mkdir(parents=True, exist_ok=True)
     if src is None:
-        dst.mkdir(parents=True, exist_ok=True)
+        dst.mkdir(mode=0o700, parents=True, exist_ok=True)
         sanitize_firefox_profile(dst)
         return
 
@@ -346,6 +347,10 @@ def seed_firefox_profile(bin_name: str, dst: Path, fast_seed: bool = False) -> N
         return ignored
 
     shutil.copytree(src, dst, ignore=ignore_fn, dirs_exist_ok=True, symlinks=True)
+    try:
+        dst.chmod(0o700)
+    except OSError:
+        pass
     sanitize_firefox_profile(dst)
 
 
@@ -354,7 +359,11 @@ def seed_chromium_profile(bin_name: str, dst: Path, fast_seed: bool = False) -> 
         return
     cfg_rel = CHROMIUM_BINS.get(bin_name)
     src = (Path.home() / ".config" / cfg_rel) if cfg_rel else None
-    dst.mkdir(parents=True, exist_ok=True)
+    dst.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        dst.chmod(0o700)
+    except OSError:
+        pass
     if src is None or not (src / "Default").is_dir():
         return
 
@@ -411,8 +420,17 @@ def find_firefox_in_netns(bin_name: str, netns_file: Path, profile_dir: Path | N
                 # Ignore content/socket child processes
                 if "-contentproc" in args:
                     continue
-                if profile_str and profile_str not in " ".join(args):
-                    continue
+                if profile_str:
+                    matched_profile = False
+                    for i, a in enumerate(args):
+                        if a in {"--profile", "-profile"} and i + 1 < len(args) and args[i + 1] == profile_str:
+                            matched_profile = True
+                            break
+                        if a in {f"--profile={profile_str}", f"-profile={profile_str}"}:
+                            matched_profile = True
+                            break
+                    if not matched_profile:
+                        continue
                 has_no_remote = "--no-remote" in args or "-no-remote" in args
                 return True, has_no_remote
             except OSError:
@@ -433,6 +451,7 @@ def prepare_browser_for_vpn(
     profile: str,
     fast_seed: bool = False,
     new_window: bool = False,
+    is_running: bool = False,
 ) -> list[str]:
     idx = find_cmd_head_index(cmd)
     if idx >= len(cmd):
@@ -447,9 +466,10 @@ def prepare_browser_for_vpn(
             extra.append("--new-window")
         return cmd[: idx + 1] + extra + cmd[idx + 1 :]
 
-    if bin_name in FIREFOX_BINS and "--profile" not in cmd and "-P" not in cmd:
+    has_ff_profile = any(a in {"--profile", "-profile", "-P"} or a.startswith(("--profile=", "-profile=")) for a in cmd)
+    if bin_name in FIREFOX_BINS and not has_ff_profile:
         profile_dir = PROFILE_ROOT / f"{profile}-{bin_name}"
-        seed_firefox_profile(bin_name, profile_dir, fast_seed=fast_seed)
+        seed_firefox_profile(bin_name, profile_dir, fast_seed=fast_seed, is_running=is_running)
         # Use an isolated app remoting name per VPN profile so:
         # 1) VPN Firefox never attaches to the host (No VPN) Firefox instance.
         # 2) Clicking VPN Firefox again can cleanly open --new-window in the same VPN instance.
@@ -506,15 +526,37 @@ def launch_in_netns(
         env["BROWSER"] = OPEN_URL_BIN
     env["VPN_ACTIVE_PROFILE"] = profile_slug
 
-    subprocess.run(["sudo", "-n", NETNS_BIN, "--profile", profile_slug, "ensure"], check=True)
+    try:
+        subprocess.run(
+            ["sudo", "-n", NETNS_BIN, "--profile", profile_slug, "ensure"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or str(exc)).strip().splitlines()
+        msg = detail[-1] if detail else f"exit code {exc.returncode}"
+        subprocess.run(
+            [
+                "omarchy-notification-send",
+                "-u",
+                "critical",
+                f"Failed to start VPN ({profile_slug})",
+                msg,
+            ],
+            env=env,
+            check=False,
+        )
+        raise
 
     idx = find_cmd_head_index(cmd)
     bin_name = Path(cmd[idx]).name if idx < len(cmd) else ""
     new_window = False
+    ff_running = False
     if bin_name in FIREFOX_BINS:
         profile_dir = PROFILE_ROOT / f"{profile_slug}-{bin_name}"
-        running, legacy_no_remote = find_firefox_in_netns(bin_name, netns_file, profile_dir)
-        if running:
+        ff_running, legacy_no_remote = find_firefox_in_netns(bin_name, netns_file, profile_dir)
+        if ff_running:
             if legacy_no_remote:
                 subprocess.run(
                     [
@@ -533,15 +575,37 @@ def launch_in_netns(
             if not has_url:
                 new_window = True
 
-    cmd = prepare_browser_for_vpn(cmd, env, profile_slug, fast_seed=fast_seed, new_window=new_window)
-    user_path = env.get("PATH", "/usr/local/bin:/usr/bin")
+    cmd = prepare_browser_for_vpn(
+        cmd,
+        env,
+        profile_slug,
+        fast_seed=fast_seed,
+        new_window=new_window,
+        is_running=ff_running,
+    )
+    # Pass user session environment as argv to /usr/bin/env AFTER vpn-netns drops
+    # privileges with setpriv, so sudoers never needs SETENV.
+    blocked_exact = {
+        "HOME", "USER", "LOGNAME", "PWD", "OLDPWD", "SHLVL", "_",
+        "BASH_ENV", "ENV", "IFS", "PYTHONPATH", "PYTHONHOME",
+        "SHELLOPTS", "BASHOPTS", "PS4", "CDPATH", "GLOBIGNORE",
+    }
+    env_args: list[str] = []
+    for k, v in env.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            continue
+        if k in blocked_exact or k.startswith(("SUDO_", "LD_", "BASH_FUNC_")):
+            continue
+        if "\x00" in v:
+            continue
+        env_args.append(f"{k}={v}")
+
     full_cmd = [
-        "sudo", "-E", "-n", NETNS_BIN, "--profile", profile_slug,
-        "exec-user", "/usr/bin/env", f"PATH={user_path}", *cmd,
+        "sudo", "-n", NETNS_BIN, "--profile", profile_slug,
+        "exec-user", "/usr/bin/env", *env_args, "--", *cmd,
     ]
     subprocess.Popen(
         full_cmd,
-        env=env,
         cwd=workdir if workdir and os.path.isdir(workdir) else str(Path.home()),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,

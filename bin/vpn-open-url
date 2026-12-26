@@ -26,7 +26,8 @@ def detect_active_profile() -> str | None:
                 continue
             try:
                 if entry.stat().st_ino == self_ino:
-                    return entry.name[4:]
+                    slug = entry.name[4:]
+                    return {"tr": "turkey", "de": "germany"}.get(slug, slug)
             except OSError:
                 continue
     except OSError:
